@@ -1,0 +1,18 @@
+[package]
+name = "personal-vpn"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+raw-window-handle = "0.6.2"
+
+[[bin]]
+name = "PersonalVPN"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+strip = true
+opt-level = "s"
+panic = "abort"

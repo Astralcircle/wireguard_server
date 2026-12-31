@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec </dev/null
+umask 077
+die() { echo "Error: $*" >&2; exit 1; }
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+
+[[ $EUID == 0 ]] || die 'Run as root or use sudo.'
+endpoint=${1:-}
+port=${2:-51820}
+action=${3:-install}
+[[ $endpoint =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || die 'Enter a public IPv4 address or hostname.'
+[[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || die 'Invalid UDP port.'
+[[ -d /run/systemd/system && -x /usr/bin/apt-get ]] || die 'Debian or Ubuntu with systemd is required.'
+exec 9>/run/wg-personal.lock
+flock -n 9 || die 'Another setup is running.'
+
+base=/etc/wireguard
+conf=$base/wg-personal.conf
+profile=$base/clients/Personal.conf
+unit=wg-quick@wg-personal
+state=$base/.personal-state
+ready() {
+    wg show wg-personal >/dev/null
+    echo "Ready: $endpoint:$port/UDP. Allow this port in your provider firewall."
+    if [[ $action == export ]]; then
+        printf '\036'
+        base64 -w0 "$profile"
+        printf '\037\n'
+    else
+        echo "Profile: $profile"
+    fi
+}
+if [[ $action == uninstall ]]; then
+    if [[ ! -f $conf ]] || ! grep -Fxq '# personal-vpn-v1' "$conf"; then
+        die 'No managed VPN found.'
+    fi
+    pub=$(awk '/^PublicKey = / {print $3; exit}' "$profile")
+    systemctl disable --now "$unit"
+    if [[ -f $state ]] && grep -qx 'forward=0' "$state"; then
+        sysctl -q -w net.ipv4.ip_forward=0
+    fi
+    rm -f "$conf" "$profile"
+    rmdir "$base/clients" 2>/dev/null || true
+    if [[ -f $state ]] && grep -qx 'tools=new' "$state" &&
+        ! compgen -G "$base/*.conf" >/dev/null && [[ -z $(wg show interfaces) ]]; then
+        if [[ $(apt-get -s remove wireguard-tools | awk '/^Remv / {print $2}') == wireguard-tools ]]; then
+            apt-get -y remove wireguard-tools || echo 'WireGuard tools retained.'
+        fi
+    fi
+    rm -f "$state"
+    echo 'Personal VPN removed. Shared networking packages were retained.'
+    printf '\036%s\037\n' "$(printf %s "$pub" | base64 -w0)"
+    exit 0
+fi
+[[ $action == install || $action == export ]] || die 'Unknown action.'
+if [[ -e $conf || -e $profile ]]; then
+    if [[ ! -s $conf || ! -s $profile ]] || ! grep -Fxq '# personal-vpn-v1' "$conf"; then
+        die 'Unrecognized or incomplete configuration — existing files were preserved'
+    fi
+    grep -Fxq "Endpoint = $endpoint:$port" "$profile" ||
+        die "Existing VPN uses a different address or port — check $profile"
+    systemctl enable --now "$unit"
+    ready
+    exit 0
+fi
+
+tools=new
+if command -v wg >/dev/null; then tools=existing; fi
+apt-get update -qq
+apt-get install -y --no-install-recommends wireguard-tools iproute2 iptables procps
+wan=$(ip -4 route get 1.1.1.1 | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}')
+[[ $wan =~ ^[a-zA-Z0-9_.-]+$ ]] || die 'No outbound IPv4 interface found.'
+if ip link show wg-personal &>/dev/null; then die 'wg-personal is in use.'; fi
+[[ -z $(ss -H -lun "sport = :$port") ]] || die "UDP $port is in use — choose another port"
+[[ -z $(ip -4 route show match 10.77.31.0/30 | grep -v '^default ' || true) &&
+   -z $(ip -4 route show root 10.77.31.0/30) ]] || die 'Subnet 10.77.31.0/30 is in use.'
+ip link add "wgp$$" type wireguard || die 'This VPS does not support kernel WireGuard.'
+ip link del "wgp$$"
+iptables -w -t nat -S >/dev/null
+iptables -w -S >/dev/null
+
+mkdir -p "$base/clients"
+chmod 700 "$base" "$base/clients"
+tmp=$(mktemp -d "$base/.personal.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+server=$(wg genkey)
+client=$(wg genkey)
+server_pub=$(wg pubkey <<<"$server")
+client_pub=$(wg pubkey <<<"$client")
+psk=$(wg genpsk)
+
+cat >"$tmp/wg-personal.conf" <<EOF
+# personal-vpn-v1
+[Interface]
+Address = 10.77.31.1/30
+ListenPort = $port
+PrivateKey = $server
+MTU = 1380
+PreUp = sysctl -q -w net.ipv4.ip_forward=1
+EOF
+
+# Install matching cleanup hooks. Limit forwarding and NAT to this peer.
+rule() {
+    local table=$1
+    shift
+    echo "PostUp = iptables -w -t $table -I $*"
+    echo "PostDown = iptables -w -t $table -D $* || true"
+}
+{
+    rule filter INPUT -i "$wan" -p udp --dport "$port" -j ACCEPT
+    rule filter FORWARD -i %i -o "$wan" -s 10.77.31.2/32 -j ACCEPT
+    rule filter FORWARD -i "$wan" -o %i -d 10.77.31.2/32 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    rule nat POSTROUTING -s 10.77.31.2/32 -o "$wan" -j MASQUERADE
+} >>"$tmp/wg-personal.conf"
+
+cat >>"$tmp/wg-personal.conf" <<EOF
+
+[Peer]
+PublicKey = $client_pub
+PresharedKey = $psk
+AllowedIPs = 10.77.31.2/32
+EOF
+
+cat >"$tmp/Personal.conf" <<EOF
+[Interface]
+PrivateKey = $client
+Address = 10.77.31.2/32, fd77:31::2/128
+DNS = 1.1.1.1, 1.0.0.1
+MTU = 1380
+
+[Peer]
+PublicKey = $server_pub
+PresharedKey = $psk
+Endpoint = $endpoint:$port
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+EOF
+
+wg-quick strip "$tmp/wg-personal.conf" >/dev/null
+wg-quick strip "$tmp/Personal.conf" >/dev/null
+mv "$tmp/wg-personal.conf" "$conf"
+mv "$tmp/Personal.conf" "$profile"
+printf 'tools=%s\nforward=%s\n' "$tools" "$(sysctl -n net.ipv4.ip_forward)" >"$state"
+systemctl enable --now "$unit" || die "Check journalctl -u $unit -n 40"
+ready
