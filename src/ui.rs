@@ -1,7 +1,4 @@
-use crate::{
-    backend::{self, Event, Settings},
-    confirm,
-};
+use crate::backend::{self, Confirmation, Event, Settings};
 use eframe::egui::{self, Frame, *};
 use std::{
     fs,
@@ -9,7 +6,6 @@ use std::{
     process::Command,
     sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::Duration,
 };
 
 const BASE: Color32 = Color32::from_gray(10);
@@ -19,7 +15,6 @@ const LINE: Color32 = Color32::from_gray(51);
 const INK: Color32 = Color32::from_gray(240);
 const SUB: Color32 = Color32::from_gray(171);
 const ERROR: Color32 = Color32::from_rgb(255, 155, 148);
-const DOWNLOAD: &str = "https://wiresock.net/wiresock-secure-connect/download";
 
 fn configure(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
@@ -167,23 +162,24 @@ struct Prompt {
 }
 
 pub struct Installer {
+    hwnd: isize,
+    confirmation: Option<Confirmation>,
     prompt: Option<Prompt>,
     fields: [String; 4],
     focus: bool,
     remove: bool,
-    has_cli: bool,
-    waiting_for_cli: bool,
     work: Option<Receiver<Event>>,
     status: String,
     error: bool,
     profile: Option<PathBuf>,
-    imported: bool,
 }
 
 impl Installer {
     pub fn new(ctx: &Context, prompt: Option<String>, answer: Sender<String>) -> Self {
         configure(ctx);
         Self {
+            hwnd: 0,
+            confirmation: None,
             prompt: prompt.map(|question| Prompt {
                 question,
                 secret: String::new(),
@@ -192,13 +188,10 @@ impl Installer {
             fields: ["", "root", "22", "51820"].map(str::to_owned),
             focus: true,
             remove: false,
-            has_cli: backend::cli().is_some(),
-            waiting_for_cli: false,
             work: None,
             status: String::new(),
             error: false,
             profile: None,
-            imported: false,
         }
     }
     fn tabs(&mut self, ui: &mut Ui) {
@@ -218,29 +211,10 @@ impl Installer {
                         self.profile = None;
                         self.status.clear();
                         self.error = false;
-                        self.imported = false;
                         self.focus = true;
                     }
                     ui.add_space(4.);
                 }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(15.);
-                ui.label(
-                    RichText::new(if self.has_cli {
-                        "WireSock ready"
-                    } else {
-                        "WireSock not found"
-                    })
-                    .size(12.5)
-                    .color(SUB),
-                );
-                ui.add_space(6.);
-                ui.label(RichText::new("●").size(10.).color(if self.has_cli {
-                    Color32::from_rgb(130, 205, 158)
-                } else {
-                    Color32::from_rgb(237, 188, 111)
-                }));
             });
         });
         ui.separator();
@@ -254,46 +228,36 @@ impl Installer {
                 return;
             }
         };
-        if self.remove
-            && !confirm(&format!(
-            "Remove {} and its keys from {}?\nThis restores the original IPv4 forwarding setting",
-            crate::TITLE,
-            cfg.host
-        )) {
-            return;
-        }
+        let hwnd = self.hwnd;
         self.error = false;
-        self.status = format!("Connecting to {} over SSH", cfg.host);
+        self.status = "Preparing setup".into();
         let (tx, rx) = mpsc::channel();
         self.work = Some(rx);
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = backend::install(cfg, &tx);
+            let result = backend::install(cfg, &tx, hwnd);
             let _ = tx.send(Event::Done(result));
             ctx.request_repaint();
         });
     }
-    fn events(&mut self, ctx: &Context) {
-        if self.waiting_for_cli {
-            self.has_cli = backend::cli().is_some();
-            self.waiting_for_cli = !self.has_cli;
-            if self.waiting_for_cli {
-                ctx.request_repaint_after(Duration::from_secs(2));
-            }
-        }
-        if let Some(rx) = &self.work {
+    fn events(&mut self) {
+        while let Some(rx) = &self.work {
             match rx.try_recv() {
                 Ok(Event::Status(msg)) => self.status = msg,
+                Ok(Event::Confirm(dialog)) => {
+                    self.confirmation = Some(dialog);
+                    break;
+                }
                 Ok(Event::Done(result)) => {
                     self.work = None;
-                    self.error = result.is_err();
+                    self.error = result.as_ref().is_err_and(|msg| !msg.is_empty());
                     self.status = match result {
                         Ok(Some(file)) => {
                             self.profile = Some(file);
                             format!("Allow UDP {} in your provider firewall", self.fields[3])
                         }
                         Ok(None) => {
-                            "VPN removed — close the UDP port in your provider firewall".into()
+                            "VPN removed - close the UDP port in your provider firewall".into()
                         }
                         Err(msg) => msg,
                     };
@@ -303,8 +267,36 @@ impl Installer {
                     self.error = true;
                     self.status = "Setup stopped unexpectedly".into();
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
             }
+        }
+    }
+    fn confirmation(&mut self, ui: &mut Ui) {
+        let dialog = self.confirmation.as_ref().unwrap();
+        let mut answer = None;
+        Frame::new().inner_margin(20).show(ui, |ui| {
+            ui.add_space(8.);
+            ui.label(medium(dialog.title, 19.).color(INK));
+            ui.add_space(14.);
+            ui.label(RichText::new(&dialog.text).size(14.).color(SUB));
+            ui.add_space((ui.available_height() - 38.).max(12.));
+            row(ui, 38., |ui| {
+                let width = (ui.available_width() - 10.) / 2.;
+                if ui
+                    .add_sized(vec2(width, 38.), Button::new(medium("Cancel", 14.)))
+                    .clicked()
+                {
+                    answer = Some(false);
+                }
+                ui.add_space(10.);
+                if primary(ui, dialog.action, true).clicked() {
+                    answer = Some(true);
+                }
+            });
+        });
+        if let Some(value) = answer {
+            let _ = self.confirmation.take().unwrap().reply.send(value);
+            ui.ctx().request_repaint();
         }
     }
     fn inputs(&mut self, ui: &mut Ui) -> bool {
@@ -353,26 +345,12 @@ impl Installer {
         submit
     }
     fn file_card(&self, ui: &mut Ui, path: &PathBuf) {
-        ui.label(
-            medium(
-                if self.imported {
-                    "Profile imported"
-                } else {
-                    "Your profile is ready"
-                },
-                18.,
-            )
-            .color(INK),
-        );
+        ui.label(medium("Your profile is ready", 18.).color(INK));
         ui.add_space(5.);
         ui.label(
-            RichText::new(if self.imported {
-                "Open WireSock and select Connect"
-            } else {
-                "Keep this file private because it contains your VPN key"
-            })
-            .size(13.)
-            .color(SUB),
+            RichText::new("Keep this file private because it contains your VPN key")
+                .size(13.)
+                .color(SUB),
         );
         ui.add_space(15.);
         Frame::new()
@@ -402,31 +380,6 @@ impl Installer {
                 );
             });
     }
-    fn profile_action(&mut self, ctx: &Context) {
-        if self.imported {
-            close(ctx);
-            return;
-        }
-        if !self.has_cli {
-            ctx.open_url(OpenUrl::new_tab(DOWNLOAD));
-            self.waiting_for_cli = true;
-            ctx.request_repaint();
-            return;
-        }
-        if let Some(path) = &self.profile {
-            match backend::import(path) {
-                Ok(()) => {
-                    self.imported = true;
-                    self.error = false;
-                    self.status.clear();
-                }
-                Err(message) => {
-                    self.error = true;
-                    self.status = message;
-                }
-            }
-        }
-    }
     fn message(&self, ui: &mut Ui) {
         row(ui, 50., |ui| {
             if self.work.is_some() {
@@ -441,8 +394,6 @@ impl Installer {
             ui.add_space(8.);
             let msg = if !self.status.is_empty() {
                 self.status.trim_end_matches(['.', '…'])
-            } else if self.imported {
-                "Your profile is available in WireSock"
             } else if self.remove {
                 "Disconnect before removing the server keys"
             } else {
@@ -477,14 +428,8 @@ impl Installer {
             self.message(ui);
             let label = if busy {
                 "Working"
-            } else if self.imported {
-                "Done"
             } else if self.profile.is_some() {
-                if self.has_cli {
-                    "Import into WireSock"
-                } else {
-                    "Get WireSock"
-                }
+                "Done"
             } else if self.remove {
                 "Uninstall VPN"
             } else {
@@ -495,7 +440,7 @@ impl Installer {
                 .inner;
             if (click || enter) && !busy {
                 if self.profile.is_some() {
-                    self.profile_action(ui.ctx());
+                    close(ui.ctx());
                 } else {
                     self.start(ui.ctx());
                 }
@@ -533,7 +478,7 @@ impl Installer {
 }
 impl Installer {
     fn screen(&mut self, ctx: &Context) {
-        self.events(ctx);
+        self.events();
         let (fullscreen, toggle, escape) = ctx.input(|input| {
             let pressed = |key| {
                 input.events.iter().any(|event| {
@@ -552,6 +497,8 @@ impl Installer {
         });
         if toggle || (fullscreen && escape) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
+        } else if escape && self.confirmation.is_some() {
+            let _ = self.confirmation.take().unwrap().reply.send(false);
         } else if escape && self.prompt.is_some() {
             close(ctx);
         }
@@ -561,6 +508,8 @@ impl Installer {
                 let available = ui.available_rect_before_wrap();
                 let limit = if self.prompt.is_some() {
                     vec2(480., 185.)
+                } else if self.confirmation.is_some() {
+                    vec2(440., 205.)
                 } else {
                     vec2(560., 310.)
                 };
@@ -574,6 +523,8 @@ impl Installer {
                             ui.set_min_size(ui.available_size());
                             if self.prompt.is_some() {
                                 self.ask(ui);
+                            } else if self.confirmation.is_some() {
+                                self.confirmation(ui);
                             } else {
                                 self.setup(ui);
                             }
@@ -583,7 +534,8 @@ impl Installer {
     }
 }
 impl eframe::App for Installer {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.hwnd = crate::windows::window_id(frame).unwrap_or_default();
         self.screen(ctx);
     }
 }
@@ -687,6 +639,27 @@ mod tests {
                 }),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn uninstall_confirmation_choices() {
+        let ctx = Context::default();
+        let (tx, _) = mpsc::channel();
+        let mut app = Installer::new(&ctx, None, tx);
+        for (x, expected) in [(120., false), (320., true)] {
+            let (reply, result) = mpsc::channel();
+            app.confirmation = Some(Confirmation {
+                title: "Uninstall VPN?",
+                text: "Remove the VPN and its keys from vpn.example.org?\nThis restores the original IPv4 forwarding setting".into(),
+                action: "Uninstall",
+                reply,
+            });
+            frame(&ctx, &mut app, vec![]);
+            frame(&ctx, &mut app, vec![]);
+            click(&ctx, &mut app, pos2(x, 226.));
+            assert_eq!(result.try_recv(), Ok(expected));
+            assert!(app.confirmation.is_none());
         }
     }
 

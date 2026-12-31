@@ -7,6 +7,13 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 extern "system" {
     fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const u32, size: u32) -> i32;
 }
+pub fn window_id(window: &impl HasWindowHandle) -> Option<isize> {
+    let handle = window.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+        _ => None,
+    }
+}
 pub fn style_frame(window: &impl HasWindowHandle) {
     let Ok(handle) = window.window_handle() else {
         return;
@@ -54,6 +61,33 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn MessageBoxW(hwnd: usize, text: *const u16, title: *const u16, style: u32) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
+}
+
+// SSH starts a separate askpass process. Only hide the originating instance.
+pub struct HiddenWindow(isize, u32);
+impl HiddenWindow {
+    pub fn parent() -> Option<Self> {
+        let value = std::env::var("PVPN_PARENT").ok()?;
+        let (hwnd, pid) = value.split_once(':')?;
+        let parent = Self(hwnd.parse().ok()?, pid.parse().ok()?);
+        parent.show(0); // SW_HIDE
+        Some(parent)
+    }
+    fn show(&self, cmd: i32) {
+        let mut pid = 0;
+        unsafe {
+            if GetWindowThreadProcessId(self.0, &mut pid) != 0 && pid == self.1 {
+                ShowWindowAsync(self.0, cmd);
+            }
+        }
+    }
+}
+impl Drop for HiddenWindow {
+    fn drop(&mut self) {
+        self.show(5); // SW_SHOW preserves maximized state
+    }
 }
 #[link(name = "kernel32")]
 extern "system" {

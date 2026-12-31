@@ -1,2 +1,3 @@
 /target/
-/WireSock Server.exe
+/WireGuard Server.exe
+VPN.conf

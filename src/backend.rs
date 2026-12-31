@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
-    sync::mpsc::Sender,
+    sync::mpsc::{self, Sender},
     thread,
 };
 
@@ -85,7 +85,7 @@ fn encode(data: &[u8]) -> String {
     String::from_utf8(buf).unwrap()
 }
 
-fn name(key: &str) -> Result<String> {
+fn legacy_name(key: &str) -> Result<String> {
     let raw = decode(key.as_bytes())?;
     let mut digest = [0; 32];
     let mut n = 32;
@@ -113,43 +113,8 @@ fn name(key: &str) -> Result<String> {
     ))
 }
 
-pub fn cli() -> Option<PathBuf> {
-    ["ProgramFiles", "ProgramFiles(x86)"]
-        .iter()
-        .filter_map(env::var_os)
-        .find_map(|root| {
-            ["WireSock Secure Connect", "WireSock Secure Connect Pro"]
-                .iter()
-                .map(|dir| {
-                    Path::new(&root)
-                        .join(dir)
-                        .join(r"command-line\wiresock-connect-cli.exe")
-                })
-                .find(|p| p.is_file())
-        })
-}
-
 pub fn system() -> PathBuf {
     PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
-}
-
-pub fn import(file: &Path) -> Result<()> {
-    let path = cli().ok_or("WireSock Secure Connect CLI is missing")?;
-    let status = Command::new(path)
-        .arg("import")
-        .arg(file)
-        .args(["-on-conflict", "skip"])
-        .creation_flags(HIDDEN)
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(
-            "Import skipped — check for an existing profile and make sure WireSock is running"
-                .into(),
-        )
-    }
 }
 
 pub struct Settings {
@@ -200,13 +165,39 @@ impl Settings {
     }
 }
 
+pub struct Confirmation {
+    pub title: &'static str,
+    pub text: String,
+    pub action: &'static str,
+    pub reply: Sender<bool>,
+}
+
 pub enum Event {
     Status(String),
+    Confirm(Confirmation),
     Done(Result<Option<PathBuf>>),
 }
 
+fn ask(tx: &Sender<Event>, title: &'static str, text: String, action: &'static str) -> bool {
+    let (reply, answer) = mpsc::channel();
+    tx.send(Event::Confirm(Confirmation {
+        title,
+        text,
+        action,
+        reply,
+    }))
+    .is_ok()
+        && answer.recv().unwrap_or(false)
+}
+
 // Read sudo's prompt separately. Passwords never appear in arguments or log output.
-fn errors(stderr: impl Read, mut input: impl Write, exe: PathBuf) -> String {
+fn errors(
+    stderr: impl Read,
+    mut input: impl Write,
+    exe: PathBuf,
+    parent: &str,
+    tx: &Sender<Event>,
+) -> String {
     let mut line = Vec::new();
     let mut last = String::new();
     for c in std::io::BufReader::new(stderr)
@@ -217,6 +208,7 @@ fn errors(stderr: impl Read, mut input: impl Write, exe: PathBuf) -> String {
         if line.ends_with(SUDO.as_bytes()) {
             let Ok(reply) = Command::new(&exe)
                 .env("PVPN_PROMPT", "1")
+                .env("PVPN_PARENT", parent)
                 .arg("Enter your sudo password")
                 .output()
             else {
@@ -228,7 +220,9 @@ fn errors(stderr: impl Read, mut input: impl Write, exe: PathBuf) -> String {
             line.clear();
         } else if c == b'\n' {
             let text = String::from_utf8_lossy(&line);
-            if !text.trim().is_empty() && !text.starts_with("Warning: Permanently added") {
+            if let Some(message) = text.trim().strip_prefix("PVPN_STATUS:") {
+                let _ = tx.send(Event::Status(message.chars().take(100).collect()));
+            } else if !text.trim().is_empty() && !text.starts_with("Warning: Permanently added") {
                 last = text.trim().chars().take(240).collect();
             }
             line.clear();
@@ -251,8 +245,19 @@ fn response(out: &[u8]) -> Result<String> {
     String::from_utf8(decode(&data[..end])?).map_err(|_| "Invalid profile encoding".into())
 }
 
-pub fn install(cfg: Settings, tx: &Sender<Event>) -> Result<Option<PathBuf>> {
+pub fn install(cfg: Settings, tx: &Sender<Event>, hwnd: isize) -> Result<Option<PathBuf>> {
+    if cfg.remove {
+        let text = format!(
+            "Remove the VPN and its keys from {}?\nThis restores the original IPv4 forwarding setting",
+            cfg.host
+        );
+        if !ask(tx, "Uninstall VPN?", text, "Uninstall") {
+            return Err(String::new());
+        }
+    }
+    let parent = format!("{hwnd}:{}", std::process::id());
     let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let file = exe.with_file_name("VPN.conf");
     let ssh = system().join(r"System32\OpenSSH\ssh.exe");
     if !ssh.is_file() {
         if confirm("Install the Windows OpenSSH Client optional feature?") {
@@ -269,7 +274,11 @@ pub fn install(cfg: Settings, tx: &Sender<Event>) -> Result<Option<PathBuf>> {
         format!("sudo -S -p '{SUDO}' ")
     };
     let data = encode(SCRIPT.replace("\r\n", "\n").as_bytes());
-    let remote=format!("umask 077; f=$(mktemp) || exit 1; trap 'rm -f $f' EXIT; echo {data} | base64 -d >$f && {sudo}bash $f {} {} {action}",cfg.host,cfg.udp);
+    let _ = tx.send(Event::Status(format!(
+        "Connecting to {} over SSH",
+        cfg.host
+    )));
+    let remote=format!("echo 'PVPN_STATUS:Connected - preparing server' >&2; umask 077; f=$(mktemp) || exit 1; trap 'rm -f $f' EXIT; echo {data} | base64 -d >$f && {sudo}bash $f {} {} {action}",cfg.host,cfg.udp);
     let mut child = Command::new(ssh)
         .creation_flags(HIDDEN)
         .args([
@@ -286,6 +295,7 @@ pub fn install(cfg: Settings, tx: &Sender<Event>) -> Result<Option<PathBuf>> {
         .env("SSH_ASKPASS", &exe)
         .env("SSH_ASKPASS_REQUIRE", "force")
         .env("PVPN_PROMPT", "1")
+        .env("PVPN_PARENT", &parent)
         .env("DISPLAY", "localhost:0")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
@@ -294,7 +304,8 @@ pub fn install(cfg: Settings, tx: &Sender<Event>) -> Result<Option<PathBuf>> {
         .map_err(|e| e.to_string())?;
     let stderr = child.stderr.take().unwrap();
     let input = child.stdin.take().unwrap();
-    let err = thread::spawn(move || errors(stderr, input, exe));
+    let progress = tx.clone();
+    let err = thread::spawn(move || errors(stderr, input, exe, &parent, &progress));
     let mut output = Vec::new();
     child
         .stdout
@@ -306,7 +317,7 @@ pub fn install(cfg: Settings, tx: &Sender<Event>) -> Result<Option<PathBuf>> {
     let msg = err.join().unwrap_or_default();
     if !status.success() {
         return Err(if msg.is_empty() {
-            "SSH setup failed — check your login and sudo access".into()
+            "SSH setup failed - check your login and sudo access".into()
         } else {
             msg
         });
@@ -315,49 +326,87 @@ pub fn install(cfg: Settings, tx: &Sender<Event>) -> Result<Option<PathBuf>> {
     let public = if cfg.remove {
         text.trim()
     } else {
-        text.lines()
-            .find_map(|l| l.strip_prefix("PublicKey = "))
-            .ok_or("Missing server key")?
+        server_key(&text)?
     };
-    let id = name(public)?;
-    let dir = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Local AppData is unavailable")?)
-        .join("PersonalVPN");
-    let file = dir.join(format!("{id}.conf"));
+    let id = legacy_name(public)?;
     if cfg.remove {
-        if confirm(&format!(
-            "Server removed\nDelete {id} from this PC and WireSock?"
-        )) {
-            if fs::read_to_string(&file).is_ok_and(|s| s.contains(&format!("PublicKey = {public}")))
-            {
-                fs::remove_file(file).map_err(|e| e.to_string())?;
-            }
-            if !cli().is_some_and(|p| {
-                Command::new(p)
-                    .args(["delete", &id])
-                    .creation_flags(HIDDEN)
-                    .status()
-                    .is_ok_and(|s| s.success())
-            }) {
-                crate::notice(&format!(
-                    "If {id} is still listed in WireSock, delete it there"
-                ));
+        let legacy = env::var_os("LOCALAPPDATA").map(|dir| {
+            PathBuf::from(dir)
+                .join("PersonalVPN")
+                .join(format!("{id}.conf"))
+        });
+        let matches = |path: &PathBuf| {
+            fs::read_to_string(path).is_ok_and(|s| server_key(&s).ok() == Some(public))
+        };
+        let files: Vec<_> = std::iter::once(file)
+            .chain(legacy)
+            .filter(matches)
+            .collect();
+        if !files.is_empty()
+            && ask(
+                tx,
+                "VPN removed",
+                "Delete the matching VPN configuration files from this PC?".into(),
+                "Delete files",
+            )
+        {
+            for path in files.into_iter().filter(matches) {
+                fs::remove_file(path)
+                    .map_err(|e| format!("VPN removed - cannot delete profile: {e}"))?;
             }
         }
         return Ok(None);
     }
     let _ = tx.send(Event::Status("Saving your private profile".into()));
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    match fs::File::create_new(&file) {
-        Ok(mut f) => f.write_all(text.as_bytes()).map_err(|e| e.to_string())?,
-        Err(_) if fs::read_to_string(&file).is_ok_and(|s| s == text) => (),
-        Err(e) => return Err(format!("Cannot save {}: {e}", file.display())),
-    }
+    save_profile(&file, &text)?;
     Ok(Some(file))
+}
+
+fn server_key(text: &str) -> Result<&str> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("PublicKey = "))
+        .ok_or_else(|| "Missing server key".into())
+}
+
+fn save_profile(file: &Path, text: &str) -> Result<()> {
+    match fs::File::create_new(file) {
+        Ok(mut f) => f.write_all(text.as_bytes()).map_err(|e| e.to_string()),
+        Err(_) if fs::read_to_string(file).is_ok_and(|s| s == text) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err("Move the existing VPN.conf and retry".into())
+        }
+        Err(e) => Err(format!("Cannot save VPN.conf: {e}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn progress_is_separate_from_errors() {
+        let (tx, rx) = mpsc::channel();
+        let stderr = b"PVPN_STATUS:Connected\r\nError: failed\nPVPN_STATUS:Stopping WireGuard\n";
+        assert_eq!(
+            errors(&stderr[..], Vec::new(), PathBuf::new(), "", &tx),
+            "Error: failed"
+        );
+        for expected in ["Connected", "Stopping WireGuard"] {
+            assert!(matches!(rx.try_recv(), Ok(Event::Status(s)) if s == expected));
+        }
+    }
+
+    #[test]
+    fn profile_does_not_replace_another_server() {
+        let dir = env::temp_dir().join(format!("profile-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("VPN.conf");
+        save_profile(&file, "first").unwrap();
+        save_profile(&file, "first").unwrap();
+        assert!(save_profile(&file, "second").is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first");
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn transport() {
         let data = encode(SCRIPT.as_bytes());
@@ -366,7 +415,7 @@ mod tests {
             SCRIPT
         );
         assert!(response(b"no frame").is_err());
-        assert_eq!(name(&encode(&[0; 32])).unwrap(), "VPN-66687AADF8");
+        assert_eq!(legacy_name(&encode(&[0; 32])).unwrap(), "VPN-66687AADF8");
     }
     #[test]
     fn parameters() {

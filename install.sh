@@ -3,8 +3,10 @@ set -euo pipefail
 exec </dev/null
 umask 077
 die() { echo "Error: $*" >&2; exit 1; }
+progress() { printf 'PVPN_STATUS:%s\n' "$1" >&2; }
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
+progress "Checking server requirements"
 [[ $EUID == 0 ]] || die 'Run as root or use sudo.'
 endpoint=${1:-}
 port=${2:-51820}
@@ -24,6 +26,7 @@ ready() {
     wg show wg-personal >/dev/null
     echo "Ready: $endpoint:$port/UDP. Allow this port in your provider firewall."
     if [[ $action == export ]]; then
+        progress "Retrieving WireGuard profile"
         printf '\036'
         base64 -w0 "$profile"
         printf '\037\n'
@@ -36,7 +39,9 @@ if [[ $action == uninstall ]]; then
         die 'No managed VPN found.'
     fi
     pub=$(awk '/^PublicKey = / {print $3; exit}' "$profile")
+    progress "Stopping WireGuard"
     systemctl disable --now "$unit"
+    progress "Restoring network settings and removing keys"
     if [[ -f $state ]] && grep -qx 'forward=0' "$state"; then
         sysctl -q -w net.ipv4.ip_forward=0
     fi
@@ -45,21 +50,23 @@ if [[ $action == uninstall ]]; then
     if [[ -f $state ]] && grep -qx 'tools=new' "$state" &&
         ! compgen -G "$base/*.conf" >/dev/null && [[ -z $(wg show interfaces) ]]; then
         if [[ $(apt-get -s remove wireguard-tools | awk '/^Remv / {print $2}') == wireguard-tools ]]; then
+            progress "Removing WireGuard tools"
             apt-get -y remove wireguard-tools || echo 'WireGuard tools retained.'
         fi
     fi
     rm -f "$state"
-    echo 'WireSock Server removed — shared networking packages were retained'
+    echo 'WireGuard Server removed - shared networking packages were retained'
     printf '\036%s\037\n' "$(printf %s "$pub" | base64 -w0)"
     exit 0
 fi
 [[ $action == install || $action == export ]] || die 'Unknown action.'
 if [[ -e $conf || -e $profile ]]; then
     if [[ ! -s $conf || ! -s $profile ]] || ! grep -Fxq '# personal-vpn-v1' "$conf"; then
-        die 'Unrecognized or incomplete configuration — existing files were preserved'
+        die 'Unrecognized or incomplete configuration - existing files were preserved'
     fi
     grep -Fxq "Endpoint = $endpoint:$port" "$profile" ||
-        die "Existing VPN uses a different address or port — check $profile"
+        die "Existing VPN uses a different address or port - check $profile"
+    progress "Starting existing WireGuard service"
     systemctl enable --now "$unit"
     ready
     exit 0
@@ -67,12 +74,15 @@ fi
 
 tools=new
 if command -v wg >/dev/null; then tools=existing; fi
+progress "Updating package lists"
 apt-get update -qq
+progress "Installing WireGuard and networking tools"
 apt-get install -y --no-install-recommends wireguard-tools iproute2 iptables procps
+progress "Checking routes, UDP port and firewall"
 wan=$(ip -4 route get 1.1.1.1 | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}')
 [[ $wan =~ ^[a-zA-Z0-9_.-]+$ ]] || die 'No outbound IPv4 interface found.'
 if ip link show wg-personal &>/dev/null; then die 'wg-personal is in use.'; fi
-[[ -z $(ss -H -lun "sport = :$port") ]] || die "UDP $port is in use — choose another port"
+[[ -z $(ss -H -lun "sport = :$port") ]] || die "UDP $port is in use - choose another port"
 [[ -z $(ip -4 route show match 10.77.31.0/30 | grep -v '^default ' || true) &&
    -z $(ip -4 route show root 10.77.31.0/30) ]] || die 'Subnet 10.77.31.0/30 is in use.'
 ip link add "wgp$$" type wireguard || die 'This VPS does not support kernel WireGuard.'
@@ -84,6 +94,7 @@ mkdir -p "$base/clients"
 chmod 700 "$base" "$base/clients"
 tmp=$(mktemp -d "$base/.personal.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+progress "Generating WireGuard keys and configuration"
 server=$(wg genkey)
 client=$(wg genkey)
 server_pub=$(wg pubkey <<<"$server")
@@ -142,5 +153,6 @@ wg-quick strip "$tmp/Personal.conf" >/dev/null
 mv "$tmp/wg-personal.conf" "$conf"
 mv "$tmp/Personal.conf" "$profile"
 printf 'tools=%s\nforward=%s\n' "$tools" "$(sysctl -n net.ipv4.ip_forward)" >"$state"
+progress "Starting WireGuard"
 systemctl enable --now "$unit" || die "Check journalctl -u $unit -n 40"
 ready

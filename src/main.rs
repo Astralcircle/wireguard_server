@@ -6,10 +6,11 @@ use eframe::egui;
 use std::{env, process, sync::mpsc};
 use windows::{confirm, install_ssh, notice, wide};
 
-const TITLE: &str = "WireSock Server";
+const TITLE: &str = "WireGuard Server";
 
-fn main() {
+fn main() -> process::ExitCode {
     let askpass = env::var_os("PVPN_PROMPT").is_some();
+    let _hidden = askpass.then(windows::HiddenWindow::parent);
     let prompt = askpass.then(|| env::args().nth(1).unwrap_or_else(|| "SSH password".into()));
     if let Some(text) = &prompt {
         if text.contains("yes/no") || env::var("SSH_ASKPASS_PROMPT").as_deref() == Ok("confirm") {
@@ -17,9 +18,9 @@ fn main() {
                 "{text}\n\nVerify the fingerprint with your provider before continuing"
             )) {
                 println!("yes");
-                return;
+                return process::ExitCode::SUCCESS;
             }
-            process::exit(1)
+            return process::ExitCode::FAILURE;
         }
     }
     let (answer, reply) = mpsc::channel();
@@ -53,13 +54,14 @@ fn main() {
     );
     if let Err(e) = result {
         notice(&format!("Could not start the installer: {e}"));
-        process::exit(1)
+        return process::ExitCode::FAILURE;
     }
     if askpass {
         if let Ok(value) = reply.try_recv() {
             println!("{value}");
         } else {
-            process::exit(1)
+            return process::ExitCode::FAILURE;
         }
     }
+    process::ExitCode::SUCCESS
 }
