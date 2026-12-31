@@ -6,6 +6,7 @@ use std::{
     process::Command,
     sync::mpsc::{self, Receiver},
     thread,
+    time::{Duration, Instant},
 };
 
 const BASE: Color32 = Color32::from_gray(10);
@@ -15,6 +16,8 @@ const LINE: Color32 = Color32::from_gray(51);
 const INK: Color32 = Color32::from_gray(240);
 const SUB: Color32 = Color32::from_gray(171);
 const ERROR: Color32 = Color32::from_rgb(255, 155, 148);
+// Vsync is off, so the frame rate has to be capped by the app itself.
+const FRAME: Duration = Duration::from_millis(16);
 
 fn configure(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
@@ -151,6 +154,20 @@ fn primary(ui: &mut Ui, label: &str, danger: bool) -> Response {
     })
     .inner
 }
+// egui's Spinner repaints without any pause, this one asks for about 30 FPS.
+fn spinner(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.), Sense::hover());
+    let time = ui.input(|i| i.time);
+    let points = (0..=20)
+        .map(|i| {
+            let angle = (time * std::f64::consts::TAU + f64::from(i) * 0.2) as f32;
+            rect.center() + 5. * vec2(angle.cos(), angle.sin())
+        })
+        .collect();
+    ui.painter()
+        .add(Shape::line(points, Stroke::new(2_f32, SUB)));
+    ui.ctx().request_repaint_after(Duration::from_millis(50));
+}
 fn close(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::Close);
 }
@@ -164,6 +181,7 @@ pub struct Installer {
     status: String,
     error: bool,
     profile: Option<PathBuf>,
+    last_frame: Instant,
 }
 
 impl Installer {
@@ -178,6 +196,7 @@ impl Installer {
             status: String::new(),
             error: false,
             profile: None,
+            last_frame: Instant::now(),
         }
     }
     fn tabs(&mut self, ui: &mut Ui) {
@@ -396,7 +415,7 @@ impl Installer {
     fn message(&self, ui: &mut Ui) {
         row(ui, 50., |ui| {
             if self.work.is_some() {
-                ui.add(Spinner::new().size(14.));
+                spinner(ui);
             } else {
                 ui.label(
                     RichText::new(if self.error { "\u{e7ba}" } else { "\u{e946}" })
@@ -525,6 +544,9 @@ impl Installer {
 }
 impl eframe::App for Installer {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        // Mouse movement alone can trigger hundreds of redraws a second.
+        thread::sleep(FRAME.saturating_sub(self.last_frame.elapsed()));
+        self.last_frame = Instant::now();
         self.screen(ctx);
     }
 }
