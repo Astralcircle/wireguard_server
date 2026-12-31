@@ -1,6 +1,6 @@
 WireGuard Server is a Windows app that sets up a personal WireGuard VPN on a Debian or Ubuntu VPS over SSH and generates a client profile
 
-Download it from the [latest release](https://github.com/Astralcircle/wiresock_server/releases/latest). Allow inbound UDP port 51820 (or your chosen VPN port) in your VPS firewall. Run the app, enter the server address, SSH port and username (user with sudo access), then click Install VPN and follow the prompts
+Download it from the [latest release](https://github.com/Astralcircle/wireguard_server/releases/latest). Allow inbound UDP port 51820 (or your chosen VPN port) in your VPS firewall. Run the app, enter the server address, SSH port and username (user with sudo access), then click Install VPN and follow the prompts
 
 The app saves VPN.conf next to the executable. Click Show file and import the profile into any compatible WireGuard client. Keep the profile private and use it on one device at a time
 
