@@ -108,7 +108,6 @@ cat >"$tmp/wg-personal.conf" <<EOF
 Address = 10.77.31.1/30
 ListenPort = $port
 PrivateKey = $server
-MTU = 1380
 PreUp = sysctl -q -w net.ipv4.ip_forward=1
 EOF
 
