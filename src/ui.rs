@@ -4,7 +4,7 @@ use std::{
     fs,
     path::PathBuf,
     process::Command,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver},
     thread,
 };
 
@@ -155,16 +155,8 @@ fn close(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::Close);
 }
 
-struct Prompt {
-    question: String,
-    secret: String,
-    answer: Sender<String>,
-}
-
 pub struct Installer {
-    hwnd: isize,
     confirmation: Option<Confirmation>,
-    prompt: Option<Prompt>,
     fields: [String; 4],
     focus: bool,
     remove: bool,
@@ -175,16 +167,10 @@ pub struct Installer {
 }
 
 impl Installer {
-    pub fn new(ctx: &Context, prompt: Option<String>, answer: Sender<String>) -> Self {
+    pub fn new(ctx: &Context) -> Self {
         configure(ctx);
         Self {
-            hwnd: 0,
             confirmation: None,
-            prompt: prompt.map(|question| Prompt {
-                question,
-                secret: String::new(),
-                answer,
-            }),
             fields: ["", "root", "22", "51820"].map(str::to_owned),
             focus: true,
             remove: false,
@@ -228,14 +214,13 @@ impl Installer {
                 return;
             }
         };
-        let hwnd = self.hwnd;
         self.error = false;
         self.status = "Preparing setup".into();
         let (tx, rx) = mpsc::channel();
         self.work = Some(rx);
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = backend::install(cfg, &tx, hwnd);
+            let result = backend::install(cfg, &tx);
             let _ = tx.send(Event::Done(result));
             ctx.request_repaint();
         });
@@ -245,6 +230,7 @@ impl Installer {
             match rx.try_recv() {
                 Ok(Event::Status(msg)) => self.status = msg,
                 Ok(Event::Confirm(dialog)) => {
+                    self.focus = dialog.secret.is_some();
                     self.confirmation = Some(dialog);
                     break;
                 }
@@ -257,7 +243,7 @@ impl Installer {
                             format!("Allow UDP {} in your provider firewall", self.fields[3])
                         }
                         Ok(None) => {
-                            "VPN removed - close the UDP port in your provider firewall".into()
+                            "VPN removed, close the UDP port in your provider firewall".into()
                         }
                         Err(msg) => msg,
                     };
@@ -272,13 +258,36 @@ impl Installer {
         }
     }
     fn confirmation(&mut self, ui: &mut Ui) {
-        let dialog = self.confirmation.as_ref().unwrap();
+        let dialog = self.confirmation.as_mut().unwrap();
         let mut answer = None;
         Frame::new().inner_margin(20).show(ui, |ui| {
             ui.add_space(8.);
             ui.label(medium(dialog.title, 19.).color(INK));
             ui.add_space(14.);
-            ui.label(RichText::new(&dialog.text).size(14.).color(SUB));
+            let mut enter = false;
+            if let Some(secret) = &mut dialog.secret {
+                ui.add(Label::new(RichText::new(&dialog.text).size(13.).color(SUB)).truncate());
+                ui.add_space(10.);
+                let edit = ui.add(
+                    TextEdit::singleline(secret)
+                        .password(true)
+                        .hint_text("Password or passphrase")
+                        .margin(Margin::symmetric(10, 8))
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::proportional(14.)),
+                );
+                if self.focus {
+                    edit.request_focus();
+                    self.focus = false;
+                }
+                enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            } else {
+                ScrollArea::vertical()
+                    .max_height(ui.available_height() - 52.)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&dialog.text).size(14.).color(SUB));
+                    });
+            }
             ui.add_space((ui.available_height() - 38.).max(12.));
             row(ui, 38., |ui| {
                 let width = (ui.available_width() - 10.) / 2.;
@@ -289,13 +298,17 @@ impl Installer {
                     answer = Some(false);
                 }
                 ui.add_space(10.);
-                if primary(ui, dialog.action, true).clicked() {
+                let danger = matches!(dialog.action, "Uninstall" | "Delete files" | "Regenerate");
+                if primary(ui, dialog.action, danger).clicked() || enter {
                     answer = Some(true);
                 }
             });
         });
         if let Some(value) = answer {
-            let _ = self.confirmation.take().unwrap().reply.send(value);
+            let dialog = self.confirmation.take().unwrap();
+            let _ = dialog
+                .reply
+                .send(value.then(|| dialog.secret.unwrap_or_else(|| "yes".into())));
             ui.ctx().request_repaint();
         }
     }
@@ -447,34 +460,6 @@ impl Installer {
             }
         });
     }
-    fn ask(&mut self, ui: &mut Ui) {
-        let prompt = self.prompt.as_mut().unwrap();
-        Frame::new().inner_margin(18).show(ui, |ui| {
-            ui.label(medium("SSH authentication", 16.));
-            ui.add_space(5.);
-            ui.add(Label::new(RichText::new(&prompt.question).size(13.).color(SUB)).truncate());
-            ui.add_space(13.);
-            let edit = ui.add(
-                TextEdit::singleline(&mut prompt.secret)
-                    .password(true)
-                    .hint_text("Password or passphrase")
-                    .margin(Margin::symmetric(10, 8))
-                    .desired_width(f32::INFINITY)
-                    .font(FontId::proportional(14.)),
-            );
-            if self.focus {
-                edit.request_focus();
-                self.focus = false;
-            }
-            ui.add_space(14.);
-            if primary(ui, "Continue", false).clicked()
-                || edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-            {
-                let _ = prompt.answer.send(std::mem::take(&mut prompt.secret));
-                close(ui.ctx());
-            }
-        });
-    }
 }
 impl Installer {
     fn screen(&mut self, ctx: &Context) {
@@ -495,21 +480,28 @@ impl Installer {
                 pressed(Key::Escape),
             )
         });
-        if toggle || (fullscreen && escape) {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && self.confirmation.is_some() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            let _ = self.confirmation.take().unwrap().reply.send(None);
+        } else if toggle || (fullscreen && escape) {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
         } else if escape && self.confirmation.is_some() {
-            let _ = self.confirmation.take().unwrap().reply.send(false);
-        } else if escape && self.prompt.is_some() {
-            close(ctx);
+            let _ = self.confirmation.take().unwrap().reply.send(None);
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BASE).inner_margin(10))
             .show(ctx, |ui| {
                 let available = ui.available_rect_before_wrap();
-                let limit = if self.prompt.is_some() {
-                    vec2(480., 185.)
-                } else if self.confirmation.is_some() {
-                    vec2(440., 205.)
+                let limit = if let Some(dialog) = &self.confirmation {
+                    vec2(
+                        440.,
+                        if dialog.action == "Trust host" {
+                            310.
+                        } else {
+                            205.
+                        },
+                    )
                 } else {
                     vec2(560., 310.)
                 };
@@ -521,9 +513,7 @@ impl Installer {
                         .corner_radius(10)
                         .show(ui, |ui| {
                             ui.set_min_size(ui.available_size());
-                            if self.prompt.is_some() {
-                                self.ask(ui);
-                            } else if self.confirmation.is_some() {
+                            if self.confirmation.is_some() {
                                 self.confirmation(ui);
                             } else {
                                 self.setup(ui);
@@ -534,8 +524,7 @@ impl Installer {
     }
 }
 impl eframe::App for Installer {
-    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        self.hwnd = crate::windows::window_id(frame).unwrap_or_default();
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.screen(ctx);
     }
 }
@@ -596,8 +585,7 @@ mod tests {
     #[test]
     fn fullscreen_shortcuts() {
         let ctx = Context::default();
-        let (tx, _) = mpsc::channel();
-        let mut app = Installer::new(&ctx, Some("SSH password".into()), tx);
+        let mut app = Installer::new(&ctx);
         for (fullscreen, key, repeat, expected) in [
             (false, Key::F11, false, Some(true)),
             (true, Key::F11, true, None),
@@ -643,22 +631,73 @@ mod tests {
     }
 
     #[test]
+    fn password_dialog_closes_once() {
+        for action in ["close", "escape", "cancel", "submit"] {
+            let ctx = Context::default();
+            let mut app = Installer::new(&ctx);
+            let (reply, result) = mpsc::channel();
+            app.confirmation = Some(Confirmation {
+                title: "SSH authentication",
+                text: "Password".into(),
+                action: "Continue",
+                secret: Some(String::new()),
+                reply,
+            });
+            frame(&ctx, &mut app, vec![]);
+            frame(&ctx, &mut app, vec![Input::Text("sample".into())]);
+            match action {
+                "close" => {
+                    let mut raw = RawInput::default();
+                    raw.viewports
+                        .get_mut(&ViewportId::ROOT)
+                        .unwrap()
+                        .events
+                        .push(ViewportEvent::Close);
+                    let out = ctx.run(raw, |ctx| app.screen(ctx));
+                    assert!(out.viewport_output[&ViewportId::ROOT]
+                        .commands
+                        .contains(&ViewportCommand::CancelClose));
+                }
+                "escape" => frame(
+                    &ctx,
+                    &mut app,
+                    vec![Input::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                ),
+                "cancel" => click(&ctx, &mut app, pos2(120., 226.)),
+                _ => click(&ctx, &mut app, pos2(320., 226.)),
+            }
+            frame(&ctx, &mut app, vec![]);
+            assert!(app.confirmation.is_none(), "{action}");
+            assert_eq!(
+                result.try_recv(),
+                Ok((action == "submit").then(|| "sample".into()))
+            );
+        }
+    }
+
+    #[test]
     fn uninstall_confirmation_choices() {
         let ctx = Context::default();
-        let (tx, _) = mpsc::channel();
-        let mut app = Installer::new(&ctx, None, tx);
+        let mut app = Installer::new(&ctx);
         for (x, expected) in [(120., false), (320., true)] {
             let (reply, result) = mpsc::channel();
             app.confirmation = Some(Confirmation {
                 title: "Uninstall VPN?",
                 text: "Remove the VPN and its keys from vpn.example.org?\nThis restores the original IPv4 forwarding setting".into(),
                 action: "Uninstall",
+                secret: None,
                 reply,
             });
             frame(&ctx, &mut app, vec![]);
             frame(&ctx, &mut app, vec![]);
             click(&ctx, &mut app, pos2(x, 226.));
-            assert_eq!(result.try_recv(), Ok(expected));
+            assert_eq!(result.try_recv(), Ok(expected.then(|| "yes".into())));
             assert!(app.confirmation.is_none());
         }
     }
@@ -666,8 +705,7 @@ mod tests {
     #[test]
     fn controls_and_mode_switch() {
         let ctx = Context::default();
-        let (tx, _) = mpsc::channel();
-        let mut app = Installer::new(&ctx, None, tx);
+        let mut app = Installer::new(&ctx);
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
         click(&ctx, &mut app, pos2(220., 277.));

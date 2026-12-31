@@ -1,3 +1,4 @@
 /target/
 /WireGuard Server.exe
 VPN.conf
+VPN.conf.*.tmp

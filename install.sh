@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec </dev/null
 umask 077
-die() { echo "Error: $*" >&2; exit 1; }
+die() { printf '%s\n' "$*" >&2; exit 1; }
 progress() { printf 'PVPN_STATUS:%s\n' "$1" >&2; }
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
@@ -35,8 +34,9 @@ ready() {
     fi
 }
 if [[ $action == uninstall ]]; then
+    exec </dev/null
     if [[ ! -f $conf ]] || ! grep -Fxq '# personal-vpn-v1' "$conf"; then
-        die 'No managed VPN found.'
+        die 'No managed VPN found'
     fi
     pub=$(awk '/^PublicKey = / {print $3; exit}' "$profile")
     progress "Stopping WireGuard"
@@ -55,36 +55,37 @@ if [[ $action == uninstall ]]; then
         fi
     fi
     rm -f "$state"
-    echo 'WireGuard Server removed - shared networking packages were retained'
+    echo 'WireGuard Server removed, shared networking packages were retained'
     printf '\036%s\037\n' "$(printf %s "$pub" | base64 -w0)"
     exit 0
 fi
 [[ $action == install || $action == export ]] || die 'Unknown action.'
+previous=
 if [[ -e $conf || -e $profile ]]; then
-    if [[ ! -s $conf || ! -s $profile ]] || ! grep -Fxq '# personal-vpn-v1' "$conf"; then
-        die 'Unrecognized or incomplete configuration - existing files were preserved'
+    if [[ ! -s $conf || ! -s $profile || ! -s $state ]] || ! grep -Fxq '# personal-vpn-v1' "$conf"; then
+        die 'Unrecognized or incomplete configuration, existing files were preserved'
     fi
-    grep -Fxq "Endpoint = $endpoint:$port" "$profile" ||
-        die "Existing VPN uses a different address or port - check $profile"
-    progress "Starting existing WireGuard service"
-    systemctl enable --now "$unit"
-    ready
-    exit 0
+    previous=$(awk '/^PublicKey = / {print $3; exit}' "$profile")
+    [[ -n $previous ]] || die 'Missing server key'
 fi
+# Let the Windows app check its destination and confirm rotation before changes.
+if [[ $action == export ]]; then
+    printf 'PVPN_PROFILE:%s\n' "$previous" >&2
+    IFS= read -r decision && [[ $decision == proceed ]] || exit 1
+fi
+exec </dev/null
 
 tools=new
-if command -v wg >/dev/null; then tools=existing; fi
-progress "Updating package lists"
-apt-get update -qq
-progress "Installing WireGuard and networking tools"
-apt-get install -y --no-install-recommends wireguard-tools iproute2 iptables procps
+if [[ -z $previous ]]; then
+    if command -v wg >/dev/null; then tools=existing; fi
+    progress "Updating package lists"
+    apt-get update -qq
+    progress "Installing WireGuard and networking tools"
+    apt-get install -y --no-install-recommends wireguard-tools iproute2 iptables procps
+fi
 progress "Checking routes, UDP port and firewall"
 wan=$(ip -4 route get 1.1.1.1 | awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}')
 [[ $wan =~ ^[a-zA-Z0-9_.-]+$ ]] || die 'No outbound IPv4 interface found.'
-if ip link show wg-personal &>/dev/null; then die 'wg-personal is in use.'; fi
-[[ -z $(ss -H -lun "sport = :$port") ]] || die "UDP $port is in use - choose another port"
-[[ -z $(ip -4 route show match 10.77.31.0/30 | grep -v '^default ' || true) &&
-   -z $(ip -4 route show root 10.77.31.0/30) ]] || die 'Subnet 10.77.31.0/30 is in use.'
 ip link add "wgp$$" type wireguard || die 'This VPS does not support kernel WireGuard.'
 ip link del "wgp$$"
 iptables -w -t nat -S >/dev/null
@@ -150,9 +151,34 @@ EOF
 
 wg-quick strip "$tmp/wg-personal.conf" >/dev/null
 wg-quick strip "$tmp/Personal.conf" >/dev/null
+if [[ -n $previous ]]; then
+    progress "Regenerating the existing VPN"
+    cp -p "$conf" "$tmp/old-server"
+    cp -p "$profile" "$tmp/old-client"
+    active=no
+    if systemctl is-active --quiet "$unit"; then active=yes; fi
+    rollback() {
+        trap - EXIT
+        progress "Restoring the previous VPN"
+        systemctl stop "$unit" || true
+        mv "$tmp/old-server" "$conf"
+        mv "$tmp/old-client" "$profile"
+        if [[ $active == yes ]]; then systemctl start "$unit"; fi
+        rm -rf "$tmp"
+    }
+    trap rollback EXIT
+    systemctl stop "$unit"
+fi
+if ip link show wg-personal &>/dev/null; then die 'wg-personal is in use.'; fi
+[[ -z $(ss -H -lun "sport = :$port") ]] || die "UDP $port is in use, choose another port"
+[[ -z $(ip -4 route show match 10.77.31.0/30 | grep -v '^default ' || true) &&
+   -z $(ip -4 route show root 10.77.31.0/30) ]] || die 'Subnet 10.77.31.0/30 is in use.'
 mv "$tmp/wg-personal.conf" "$conf"
 mv "$tmp/Personal.conf" "$profile"
-printf 'tools=%s\nforward=%s\n' "$tools" "$(sysctl -n net.ipv4.ip_forward)" >"$state"
+if [[ -z $previous ]]; then
+    printf 'tools=%s\nforward=%s\n' "$tools" "$(sysctl -n net.ipv4.ip_forward)" >"$state"
+fi
 progress "Starting WireGuard"
 systemctl enable --now "$unit" || die "Check journalctl -u $unit -n 40"
 ready
+trap 'rm -rf "$tmp"' EXIT
