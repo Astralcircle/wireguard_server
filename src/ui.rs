@@ -254,8 +254,10 @@ impl Installer {
                 return;
             }
         };
-        if self.remove && !confirm(&format!(
-            "Remove Personal VPN and its keys from {}?\nThis restores the original IPv4 forwarding setting",
+        if self.remove
+            && !confirm(&format!(
+            "Remove {} and its keys from {}?\nThis restores the original IPv4 forwarding setting",
+            crate::TITLE,
             cfg.host
         )) {
             return;
@@ -532,7 +534,25 @@ impl Installer {
 impl Installer {
     fn screen(&mut self, ctx: &Context) {
         self.events(ctx);
-        if ctx.input(|i| i.key_pressed(Key::Escape)) && self.prompt.is_some() {
+        let (fullscreen, toggle, escape) = ctx.input(|input| {
+            let pressed = |key| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
+                            if *k == key && modifiers.is_none()
+                    )
+                })
+            };
+            (
+                input.viewport().fullscreen.unwrap_or(false),
+                pressed(Key::F11),
+                pressed(Key::Escape),
+            )
+        });
+        if toggle || (fullscreen && escape) {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
+        } else if escape && self.prompt.is_some() {
             close(ctx);
         }
         egui::CentralPanel::default()
@@ -619,6 +639,55 @@ mod tests {
                 Input::Paste(text.into()),
             ],
         );
+    }
+
+    #[test]
+    fn fullscreen_shortcuts() {
+        let ctx = Context::default();
+        let (tx, _) = mpsc::channel();
+        let mut app = Installer::new(&ctx, Some("SSH password".into()), tx);
+        for (fullscreen, key, repeat, expected) in [
+            (false, Key::F11, false, Some(true)),
+            (true, Key::F11, true, None),
+            (true, Key::F11, false, Some(false)),
+            (true, Key::Escape, false, Some(false)),
+        ] {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .fullscreen = Some(fullscreen);
+            input.events.push(Input::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat,
+                modifiers: Modifiers::NONE,
+            });
+            if !repeat {
+                input.events.insert(
+                    0,
+                    Input::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                );
+            }
+            let output = ctx.run(input, |ctx| app.screen(ctx));
+            let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+            assert!(!commands.contains(&ViewportCommand::Close));
+            assert_eq!(
+                commands.iter().find_map(|cmd| match cmd {
+                    ViewportCommand::Fullscreen(value) => Some(*value),
+                    _ => None,
+                }),
+                expected
+            );
+        }
     }
 
     #[test]

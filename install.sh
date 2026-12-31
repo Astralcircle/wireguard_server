@@ -49,7 +49,7 @@ if [[ $action == uninstall ]]; then
         fi
     fi
     rm -f "$state"
-    echo 'Personal VPN removed. Shared networking packages were retained.'
+    echo 'WireSock Server removed — shared networking packages were retained'
     printf '\036%s\037\n' "$(printf %s "$pub" | base64 -w0)"
     exit 0
 fi

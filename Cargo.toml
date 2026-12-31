@@ -1,5 +1,5 @@
 [package]
-name = "personal-vpn"
+name = "wiresock-server"
 version = "1.0.0"
 edition = "2021"
 
@@ -8,7 +8,7 @@ eframe = { version = "0.31.1", default-features = false, features = ["default_fo
 raw-window-handle = "0.6.2"
 
 [[bin]]
-name = "PersonalVPN"
+name = "WireSockServer"
 path = "src/main.rs"
 
 [profile.release]

@@ -6,7 +6,7 @@ use eframe::egui;
 use std::{env, process, sync::mpsc};
 use windows::{confirm, install_ssh, notice, wide};
 
-const TITLE: &str = "Personal VPN";
+const TITLE: &str = "WireSock Server";
 
 fn main() {
     let askpass = env::var_os("PVPN_PROMPT").is_some();
