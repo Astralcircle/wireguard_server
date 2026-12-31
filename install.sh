@@ -138,7 +138,6 @@ cat >"$tmp/Personal.conf" <<EOF
 PrivateKey = $client
 Address = 10.77.31.2/32, fd77:31::2/128
 DNS = 1.1.1.1, 1.0.0.1
-MTU = 1380
 
 [Peer]
 PublicKey = $server_pub
