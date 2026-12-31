@@ -1,0 +1,46 @@
+name: Build Personal VPN
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+
+      - name: Run tests
+        run: cargo test --release --locked
+
+      - name: Build installer
+        run: cargo build --release --locked --bin PersonalVPN
+
+      - name: Embed Windows icon
+        run: |
+          rustc --edition 2021 tools/embed_icon.rs -o target/embed_icon.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/release/PersonalVPN.exe target/PersonalVPN.exe
+          ./target/embed_icon.exe target/PersonalVPN.exe
+
+      - name: Upload PersonalVPN.exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: target/PersonalVPN.exe
+          archive: false
+          if-no-files-found: error
