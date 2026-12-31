@@ -57,6 +57,8 @@ fn configure(ctx: &Context) {
 		s.visuals.extreme_bg_color = INPUT;
 		s.visuals.selection.bg_fill = Color32::from_rgb(60, 79, 119);
 		s.visuals.selection.stroke = Stroke::new(1_f32, Color32::from_gray(150));
+		// A steady caret lets focused fields sleep until the next input event.
+		s.visuals.text_cursor.blink = false;
 		s.visuals.text_cursor.stroke = Stroke::new(1.3_f32, INK);
 		s.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1_f32, INK);
 		s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, LINE);
@@ -164,7 +166,9 @@ fn spinner(ui: &mut Ui) {
 		.collect();
 	ui.painter()
 		.add(Shape::line(points, Stroke::new(2_f32, SUB)));
-	ui.ctx().request_repaint_after(Duration::from_millis(33));
+	// egui subtracts the predicted frame time from the requested delay.
+	let lead = ui.input(|i| i.predicted_dt);
+	ui.ctx().request_repaint_after(Duration::from_secs_f32(lead + 1. / 60.));
 }
 fn close(ctx: &Context) {
 	ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -213,6 +217,7 @@ impl Installer {
 						self.status.clear();
 						self.error = false;
 						self.focus = true;
+						ui.ctx().request_discard("tab changed");
 					}
 					ui.add_space(4.);
 				}
@@ -324,7 +329,7 @@ impl Installer {
 			let _ = dialog
 				.reply
 				.send(value.then(|| dialog.secret.unwrap_or_else(|| "yes".into())));
-			ui.ctx().request_repaint();
+			ui.ctx().request_discard("confirmation answered");
 		}
 	}
 	fn inputs(&mut self, ui: &mut Ui) -> bool {
@@ -471,6 +476,7 @@ impl Installer {
 					close(ui.ctx());
 				} else {
 					self.start(ui.ctx());
+					ui.ctx().request_discard("show validation or progress");
 				}
 			}
 		});
@@ -595,6 +601,18 @@ mod tests {
 				Input::Paste(text.into()),
 			],
 		);
+	}
+
+	#[test]
+	fn focused_form_sleeps_and_accepts_input_immediately() {
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		for _ in 0..4 {
+			frame(&ctx, &mut app, vec![]);
+		}
+		assert!(!ctx.has_requested_repaint());
+		frame(&ctx, &mut app, vec![Input::Text("vpn".into())]);
+		assert_eq!(app.fields[0], "vpn");
 	}
 
 	#[test]

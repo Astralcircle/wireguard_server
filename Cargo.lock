@@ -2452,6 +2452,7 @@ version = "1.0.0"
 dependencies = [
  "eframe",
  "raw-window-handle",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

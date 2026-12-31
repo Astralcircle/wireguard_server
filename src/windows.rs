@@ -1,8 +1,57 @@
-//! Native Windows consent dialogs and optional OpenSSH installation.
+//! Native Windows frame, consent dialogs and optional OpenSSH installation.
 use crate::{backend, TITLE};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::{
+	Foundation::HWND,
+	Graphics::Gdi::{InvalidateRect, ValidateRect},
+	UI::{
+		Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+		WindowsAndMessaging::{
+			DefWindowProcW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_DPICHANGED,
+			WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SIZING, WM_WINDOWPOSCHANGED,
+		},
+	},
+};
 
-// Appearance only: Windows owns the non-client area, hit testing and system menu.
+unsafe extern "system" fn frame_proc(
+	hwnd: HWND,
+	msg: u32,
+	wparam: usize,
+	lparam: isize,
+	id: usize,
+	moving: usize,
+) -> isize {
+	match msg {
+		// WM_ENTERSIZEMOVE also starts resizes. Wait for an actual move.
+		WM_MOVING if moving == 0 => {
+			SetWindowSubclass(hwnd, Some(frame_proc), id, 1);
+		}
+		WM_PAINT if moving != 0 => {
+			// The compositor retains the client image during a title-bar drag.
+			// Consume paint requests without submitting another OpenGL frame.
+			ValidateRect(hwnd, std::ptr::null());
+			return 0;
+		}
+		WM_EXITSIZEMOVE | WM_SIZE | WM_SIZING | WM_DPICHANGED if moving != 0 => {
+			SetWindowSubclass(hwnd, Some(frame_proc), id, 0);
+			InvalidateRect(hwnd, std::ptr::null(), 0);
+		}
+		WM_WINDOWPOSCHANGED if lparam != 0 => {
+			// Windows supplies a WINDOWPOS for the duration of this message.
+			let flags = (*(lparam as *const WINDOWPOS)).flags;
+			if flags & (SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED) == SWP_NOSIZE {
+				// Skip winit's redraw on position-only changes.
+				return DefWindowProcW(hwnd, msg, wparam, lparam);
+			}
+		}
+		WM_NCDESTROY => {
+			RemoveWindowSubclass(hwnd, Some(frame_proc), id);
+		}
+		_ => {}
+	}
+	DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
 #[link(name = "dwmapi", kind = "raw-dylib")]
 extern "system" {
 	fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const u32, size: u32) -> i32;
@@ -15,6 +64,7 @@ pub fn style_frame(window: &impl HasWindowHandle) {
 		return;
 	};
 	unsafe {
+		SetWindowSubclass(win.hwnd.get() as HWND, Some(frame_proc), 1, 0);
 		let set = |attribute, value| DwmSetWindowAttribute(win.hwnd.get(), attribute, &value, 4);
 		if set(20, 1) < 0 {
 			set(19, 1);
