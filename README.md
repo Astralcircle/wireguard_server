@@ -6,5 +6,4 @@ The app saves VPN.conf next to the executable. Click Show file and import the pr
 
 To remove the VPN, disconnect, open Uninstall, enter the same SSH details and click Uninstall VPN. Close the UDP port in your firewall
 
-<img src="screenshots/install.png" alt="WireGuard Server installation form" width="49%">
-<img src="screenshots/uninstall.png" alt="WireGuard Server uninstall form" width="49%">
+<img src="screenshots/install.png" alt="WireGuard Server installation form" width="49%"> <img src="screenshots/uninstall.png" alt="WireGuard Server uninstall form" width="49%">
