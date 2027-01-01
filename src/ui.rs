@@ -19,6 +19,7 @@ const ERROR: Color32 = Color32::from_rgb(255, 155, 148);
 const DEVICE_MESSAGE: f32 = 46.;
 const ROW_PADDING: f32 = 5.;
 const ROW_HEIGHT: f32 = 42.;
+const PENCIL_SPACE: f32 = 28.;
 const PROFILE_COLORS: [Color32; 6] = [
 	Color32::from_rgb(127, 174, 224),
 	Color32::from_rgb(111, 192, 166),
@@ -112,22 +113,35 @@ fn row<R>(ui: &mut Ui, height: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
 	.inner
 }
 
-fn profile_row(ui: &mut Ui, device: &Device, first: bool) {
+enum RowAction {
+	Rename(Device),
+	Revoke(Device),
+	Export(Device, bool),
+	Move(Request),
+}
+
+fn profile_row(ui: &mut Ui, device: &Device, lifted: bool) -> (Option<RowAction>, Rect) {
 	let rect = ui.max_rect();
+	let mut action = None;
 	let highlight = rect.expand2(vec2(ROW_PADDING, 0.)).shrink2(vec2(0., 4.));
-	if !first
-		&& ui
-			.clip_rect()
-			.shrink(ROW_PADDING)
-			.contains(rect.center_top())
-	{
-		ui.painter().hline(
-			highlight.x_range(),
-			rect.top(),
-			Stroke::new(1_f32, Color32::from_gray(57)),
+	if lifted {
+		let card = highlight.expand2(vec2(0., 2.));
+		ui.painter().rect_filled(
+			card.translate(vec2(0., 2.)),
+			6,
+			Color32::from_black_alpha(85),
 		);
-	}
-	if ui.is_enabled() && ui.rect_contains_pointer(highlight) {
+		ui.painter().rect(
+			card,
+			6,
+			Color32::from_gray(48),
+			Stroke::new(1_f32, Color32::from_gray(80)),
+			StrokeKind::Inside,
+		);
+	} else if ui.is_enabled()
+		&& ui.ctx().dragged_id().is_none()
+		&& ui.rect_contains_pointer(highlight)
+	{
 		ui.painter()
 			.rect_filled(highlight, 5, Color32::from_gray(42));
 	}
@@ -135,17 +149,249 @@ fn profile_row(ui: &mut Ui, device: &Device, first: bool) {
 	let (bar, _) = ui.allocate_exact_size(vec2(3., 18.), Sense::hover());
 	ui.painter().rect_filled(bar, 2, accent);
 	ui.add_space(9.);
-	let width = (ui.available_width() - 258.).clamp(60., 164.);
-	ui.allocate_ui(vec2(width, 20.), |ui| {
-		ui.set_width(width);
-		ui.add(Label::new(medium(&device.name, 14.)).truncate());
-	});
-	ui.add_space(16.);
-	ui.label(
-		RichText::new(format!("10.77.31.{}", device.number))
-			.size(13.)
-			.color(SUB),
+	let width = (ui.available_width() - 242. - PENCIL_SPACE).clamp(48., 152.);
+	let label = ui
+		.allocate_ui(vec2(width, 20.), |ui| {
+			ui.set_width(width);
+			ui.add(
+				Label::new(medium(&device.name, 14.))
+					.selectable(false)
+					.truncate(),
+			)
+		})
+		.inner;
+	let pencil = Rect::from_center_size(
+		label.rect.right_center() + vec2(PENCIL_SPACE - 11., 0.),
+		vec2(22., 26.),
 	);
+	if ui.is_enabled()
+		&& ui.ctx().dragged_id().is_none()
+		&& ui.rect_contains_pointer(label.rect.union(pencil))
+	{
+		let edit = ui
+			.interact(pencil, ui.id().with("rename"), Sense::click())
+			.on_hover_cursor(CursorIcon::PointingHand);
+		ui.painter().text(
+			pencil.center(),
+			Align2::CENTER_CENTER,
+			"\u{e70f}",
+			FontId::proportional(13.),
+			if edit.hovered() { INK } else { SUB },
+		);
+		if edit.on_hover_text("Rename device").clicked() {
+			action = Some(RowAction::Rename(device.clone()));
+		}
+	}
+	ui.add_space(PENCIL_SPACE);
+	ui.add(
+		Label::new(
+			RichText::new(format!("10.77.31.{}", device.number))
+				.size(13.)
+				.color(SUB),
+		)
+		.selectable(false),
+	);
+	ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+		if ui
+			.button(RichText::new("\u{e74d}").color(ERROR))
+			.on_hover_text("Revoke access")
+			.clicked()
+		{
+			action = Some(RowAction::Revoke(device.clone()));
+		}
+		ui.add_space(6.);
+		if ui
+			.button("QR")
+			.on_hover_text("Show private QR code")
+			.clicked()
+		{
+			action = Some(RowAction::Export(device.clone(), true));
+		}
+		ui.add_space(6.);
+		if ui
+			.button("\u{e896}  Save")
+			.on_hover_text("Save private .conf file")
+			.clicked()
+		{
+			action = Some(RowAction::Export(device.clone(), false));
+		}
+	});
+	(action, bar)
+}
+
+#[derive(Default)]
+struct ProfileList {
+	movement: Option<ProfileMove>,
+	// The profile can change index before the animation finishes.
+	lifted: Option<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct ProfileMove {
+	from: usize,
+	to: usize,
+	grab_y: f32,
+}
+
+impl ProfileMove {
+	fn slot(self, index: usize) -> usize {
+		if index == self.from {
+			self.to
+		} else if self.from < index && index <= self.to {
+			index - 1
+		} else if self.to <= index && index < self.from {
+			index + 1
+		} else {
+			index
+		}
+	}
+
+	fn request(self, peers: &[Device]) -> Request {
+		let before = self.to + usize::from(self.to > self.from);
+		Request::MoveBefore(peers[self.from].clone(), peers.get(before).cloned())
+	}
+}
+
+fn scroll_drag(ui: &Ui, content: Rect, pointer: Pos2) {
+	let view = ui.clip_rect();
+	let speed =
+		((view.top() + 20. - pointer.y).max(0.) - (pointer.y - view.bottom() + 20.).max(0.)) * 18.;
+	if (speed > 0. && content.top() < view.top())
+		|| (speed < 0. && content.bottom() > view.bottom())
+	{
+		let delta = speed * ui.input(|i| i.stable_dt.min(0.05));
+		ui.scroll_with_delta_animation(vec2(0., delta), style::ScrollAnimation::none());
+		ui.ctx().request_repaint();
+	}
+}
+
+fn profile_list(ui: &mut Ui, peers: &[Device], list: &mut ProfileList) -> Option<RowAction> {
+	let size = vec2(ui.available_width(), ROW_HEIGHT);
+	let (content, _) =
+		ui.allocate_exact_size(vec2(size.x, size.y * peers.len() as f32), Sense::hover());
+	let mut held = None;
+	let mut action = None;
+
+	// Keep the preview in place while the server confirms the drop.
+	let sortable = ui.is_enabled() && peers.len() > 1;
+	let list_id = ui.id();
+	let handle_id = |index: usize| list_id.with(("sort", peers[index].number));
+	if sortable {
+		if let Some(mut drag) = list.movement.take() {
+			let id = handle_id(drag.from);
+			let (pointer, down, released) = ui.input(|i| {
+				(
+					i.pointer.interact_pos(),
+					i.pointer.primary_down(),
+					i.pointer.primary_released(),
+				)
+			});
+			if let Some(pointer) = pointer {
+				let top =
+					(pointer.y - drag.grab_y).clamp(content.top(), content.bottom() - ROW_HEIGHT);
+				drag.to = ((top - content.top()) / ROW_HEIGHT).round() as usize;
+				if down && ui.ctx().is_being_dragged(id) {
+					list.movement = Some(drag);
+					held = Some((drag.from, top));
+					if ui.clip_rect().contains(pointer) {
+						scroll_drag(ui, content, pointer);
+					}
+				} else if released
+					&& ui.ctx().drag_stopped_id() == Some(id)
+					&& ui.clip_rect().contains(pointer)
+					&& drag.from != drag.to
+				{
+					list.movement = Some(drag);
+					action = Some(RowAction::Move(drag.request(peers)));
+				}
+			}
+		}
+	}
+
+	// Draw the lifted profile last, including while its neighbors settle after a drop.
+	let lifted = list
+		.lifted
+		.and_then(|number| peers.iter().position(|p| p.number == number));
+	let mut animating = false;
+	let mut paint = |index: usize| {
+		let device = &peers[index];
+		let target = list.movement.map_or(index, |m| m.slot(index)) as f32 * ROW_HEIGHT;
+		let id = ui.id().with(("profile-y", device.number));
+		let offset = if let Some((_, top)) = held.filter(|(source, _)| *source == index) {
+			let y = top - content.top();
+			ui.ctx().animate_value_with_time(id, y, 0.);
+			y
+		} else if lifted.is_some() {
+			let y = ui.ctx().animate_value_with_time(id, target, 0.13);
+			animating |= y != target;
+			y
+		} else {
+			ui.ctx().animate_value_with_time(id, target, 0.);
+			target
+		};
+		let rect = Rect::from_min_size(content.min + vec2(0., offset), size);
+		if !ui.is_rect_visible(rect) {
+			return;
+		}
+		if lifted.is_none()
+			&& index != 0
+			&& ui
+				.clip_rect()
+				.shrink(ROW_PADDING)
+				.contains(rect.center_top())
+		{
+			ui.painter().hline(
+				rect.expand(ROW_PADDING).x_range(),
+				rect.top(),
+				Stroke::new(1_f32, Color32::from_gray(57)),
+			);
+		}
+		let mut child = ui.new_child(
+			UiBuilder::new()
+				.id_salt(device.number)
+				.max_rect(rect)
+				.layout(Layout::left_to_right(Align::Center)),
+		);
+		let (clicked, bar) = profile_row(&mut child, device, lifted == Some(index));
+		if clicked.is_some() {
+			action = clicked;
+		}
+		if sortable {
+			let grip = bar.expand2(vec2(5., 6.));
+			let handle = ui.interact(grip, handle_id(index), Sense::drag());
+			if ui.rect_contains_pointer(grip) {
+				ui.ctx().set_cursor_icon(CursorIcon::Grab);
+			}
+			if handle.drag_started_by(PointerButton::Primary) {
+				if let Some(origin) = ui
+					.input(|i| i.pointer.press_origin())
+					.filter(|pos| grip.contains(*pos))
+				{
+					list.lifted = Some(device.number);
+					list.movement = Some(ProfileMove {
+						from: index,
+						to: index,
+						grab_y: origin.y - rect.top(),
+					});
+					ui.ctx().request_repaint();
+				}
+			}
+		}
+	};
+	for index in 0..peers.len() {
+		if lifted != Some(index) {
+			paint(index);
+		}
+	}
+	if let Some(index) = lifted {
+		paint(index);
+	}
+	if held.is_some() {
+		ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+	} else if list.movement.is_none() && !animating && list.lifted.take().is_some() {
+		ui.ctx().request_repaint();
+	}
+	action
 }
 
 fn field(
@@ -237,6 +483,7 @@ enum Export {
 enum Page {
 	List,
 	Add(String),
+	Rename(Device, String),
 	Revoke(Device),
 	Qr(String, TextureHandle),
 }
@@ -271,6 +518,7 @@ pub struct Installer {
 	session: Option<Session>,
 	busy: bool,
 	devices: Option<Vec<Device>>,
+	profiles: ProfileList,
 	page: Page,
 	export: Option<Export>,
 	status: String,
@@ -288,6 +536,7 @@ impl Installer {
 			session: None,
 			busy: false,
 			devices: None,
+			profiles: ProfileList::default(),
 			page: Page::List,
 			export: None,
 			status: String::new(),
@@ -297,6 +546,7 @@ impl Installer {
 	fn reset(&mut self) {
 		self.session = None;
 		self.devices = None;
+		self.profiles = ProfileList::default();
 		self.export = None;
 		self.busy = false;
 		self.page = Page::List;
@@ -306,6 +556,7 @@ impl Installer {
 	}
 	fn fail(&mut self, message: String) {
 		self.busy = false;
+		self.profiles.movement = None;
 		self.export = None;
 		self.error = !message.is_empty();
 		self.status = message;
@@ -397,6 +648,7 @@ impl Installer {
 					} else {
 						match &self.page {
 							Page::Add(name) => format!("The profile for {name} is ready"),
+							Page::Rename(_, name) => format!("Device renamed to {name}"),
 							Page::Revoke(device) => format!("Access revoked for {}", device.name),
 							_ => String::new(),
 						}
@@ -404,11 +656,14 @@ impl Installer {
 					self.mode = Mode::Devices;
 					self.busy = false;
 					self.devices = Some(devices);
+					self.profiles.movement = None;
 					self.page = Page::List;
 					self.error = false;
 				}
 				Ok(Event::Rejected(msg)) => {
-					self.page = Page::List;
+					if !matches!(self.page, Page::Rename(_, _)) {
+						self.page = Page::List;
+					}
 					self.fail(msg);
 				}
 				Ok(Event::Profile(text)) => {
@@ -544,8 +799,7 @@ impl Installer {
 		submit
 	}
 	fn device_list(&mut self, ui: &mut Ui) {
-		let mut export = None;
-		let mut revoke = None;
+		let mut action = None;
 		ui.add_enabled_ui(!self.busy, |ui| {
 			Frame::new()
 				.fill(INPUT)
@@ -562,6 +816,7 @@ impl Installer {
 					let peers = self.devices.as_ref().unwrap();
 					let list_height = (ui.available_height() - 38. - DEVICE_MESSAGE).max(84.);
 					ScrollArea::vertical()
+						.drag_to_scroll(false)
 						.auto_shrink([false, false])
 						.max_height(list_height)
 						.show(ui, |ui| {
@@ -573,48 +828,20 @@ impl Installer {
 							// Match the left inset and keep the hover fill clear of the scrollbar.
 							ui.set_width(ui.available_width() - 6. - scrollbar);
 							if peers.is_empty() {
-								row(ui, 80., |ui| {
-									ui.label(
-										RichText::new("Add your first device to create a profile")
-											.color(SUB),
-									);
-								});
+								let (rect, _) = ui.allocate_exact_size(
+									vec2(ui.available_width(), list_height),
+									Sense::hover(),
+								);
+								let prompt = ui.painter().layout_no_wrap(
+									"Add your first device to create a profile".into(),
+									FontId::proportional(14.),
+									SUB,
+								);
+								let pos = rect.center() - prompt.mesh_bounds.center().to_vec2();
+								ui.painter().galley(pos, prompt, SUB);
+								return;
 							}
-							for (index, device) in peers.iter().enumerate() {
-								ui.push_id(&device.name, |ui| {
-									row(ui, ROW_HEIGHT, |ui| {
-										profile_row(ui, device, index == 0);
-										ui.with_layout(
-											Layout::right_to_left(Align::Center),
-											|ui| {
-												if ui
-													.button(RichText::new("\u{e74d}").color(ERROR))
-													.on_hover_text("Revoke access")
-													.clicked()
-												{
-													revoke = Some(device.clone());
-												}
-												ui.add_space(6.);
-												if ui
-													.button("QR")
-													.on_hover_text("Show private QR code")
-													.clicked()
-												{
-													export = Some((device.clone(), true));
-												}
-												ui.add_space(6.);
-												if ui
-													.button("\u{e896}  Save")
-													.on_hover_text("Save private .conf file")
-													.clicked()
-												{
-													export = Some((device.clone(), false));
-												}
-											},
-										);
-									});
-								});
-							}
+							action = profile_list(ui, peers, &mut self.profiles);
 						});
 				});
 		});
@@ -629,11 +856,18 @@ impl Installer {
 			self.focus = true;
 			self.status.clear();
 			self.error = false;
-		} else if let Some(device) = revoke {
+		} else if let Some(RowAction::Move(request)) = action {
+			self.request(request, "Saving device order");
+		} else if let Some(RowAction::Rename(device)) = action {
+			self.page = Page::Rename(device.clone(), device.name);
+			self.focus = true;
+			self.status.clear();
+			self.error = false;
+		} else if let Some(RowAction::Revoke(device)) = action {
 			self.page = Page::Revoke(device);
 			self.status.clear();
 			self.error = false;
-		} else if let Some((device, qr)) = export {
+		} else if let Some(RowAction::Export(device, qr)) = action {
 			let destination = if qr {
 				Export::Qr(device.name.clone())
 			} else {
@@ -656,11 +890,20 @@ impl Installer {
 	fn edit_device(&mut self, ui: &mut Ui) {
 		let mut submit = false;
 		let danger = matches!(self.page, Page::Revoke(_));
+		let rename = matches!(self.page, Page::Rename(_, _));
 		ui.add_enabled_ui(!self.busy, |ui| {
 			ui.set_min_height(132.);
 			match &mut self.page {
-				Page::Add(name) => {
-					let edit = field(ui, 4, "Device name", "Phone", name, ui.available_width(), self.focus);
+				Page::Add(name) | Page::Rename(_, name) => {
+					let title = if rename { "New device name" } else { "Device name" };
+					let edit = field(ui, 4, title, "Phone", name, ui.available_width(), self.focus);
+					if rename && self.focus {
+						let mut state = TextEdit::load_state(ui.ctx(), edit.id).unwrap_or_default();
+						state.cursor.set_char_range(Some(text::CCursorRange::two(
+							text::CCursor::new(0), text::CCursor::new(name.chars().count()),
+						)));
+						state.store(ui.ctx(), edit.id);
+					}
 					self.focus = false;
 					if edit.changed() {
 						self.status.clear();
@@ -687,8 +930,14 @@ impl Installer {
 					.add_sized(vec2(width, 38.), Button::new(medium("Cancel", 14.)))
 					.clicked();
 				ui.add_space(10.);
-				submit |=
-					primary(ui, if danger { "Revoke" } else { "Add device" }, danger).clicked();
+				let label = if danger {
+					"Revoke"
+				} else if rename {
+					"Rename"
+				} else {
+					"Add device"
+				};
+				submit |= primary(ui, label, danger).clicked();
 			});
 		});
 		if cancel {
@@ -697,10 +946,14 @@ impl Installer {
 			self.error = false;
 		} else if submit && !self.busy {
 			match &self.page {
-				Page::Add(name) if !backend::valid_name(name) => {
+				Page::Add(name) | Page::Rename(_, name) if !backend::valid_name(name) => {
 					self.fail("Enter a valid, non-reserved device name".into())
 				}
 				Page::Add(name) => self.request(Request::Add(name.clone()), "Creating device"),
+				Page::Rename(device, name) => self.request(
+					Request::Rename(device.clone(), name.clone()),
+					"Renaming device",
+				),
 				Page::Revoke(device) => {
 					self.request(Request::Remove(device.clone()), "Revoking access")
 				}
@@ -858,6 +1111,8 @@ impl Installer {
 		if closing && self.confirmation.is_some() {
 			ctx.send_viewport_cmd(ViewportCommand::CancelClose);
 			let _ = self.confirmation.take().unwrap().reply.send(None);
+		} else if escape && !self.busy && self.profiles.movement.is_some() {
+			self.profiles.movement = None;
 		} else if toggle || (fullscreen && escape) {
 			ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
 		} else if escape && self.confirmation.is_some() {
@@ -1261,6 +1516,248 @@ mod tests {
 				assert!(addresses[i].left() - names[i].right() >= 12.);
 				assert!(saves[i].left() - addresses[i].right() >= 12.);
 			}
+		}
+	}
+
+	#[test]
+	fn empty_prompt_is_centered_in_list() {
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		app.mode = Mode::Devices;
+		app.devices = Some(vec![]);
+		for size in [vec2(456., 330.), vec2(600., 560.)] {
+			let raw = RawInput {
+				screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+				..Default::default()
+			};
+			let output = ctx.run(raw, |ctx| app.screen(ctx));
+			let (mut panel, mut text) = (None, None);
+			for shape in output.shapes {
+				match shape.shape {
+					Shape::Rect(r) if r.fill == INPUT && r.rect.height() > 80. => {
+						panel = Some(r.rect)
+					}
+					Shape::Text(t) if t.galley.text().starts_with("Add your first") => {
+						text = Some(t.visual_bounding_rect())
+					}
+					_ => {}
+				}
+			}
+			assert!(
+				panel.unwrap().center().distance(text.unwrap().center()) < 2.,
+				"{panel:?} {text:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn pencil_renames_and_drag_moves_one_profile() {
+		use base64::{engine::general_purpose::STANDARD, Engine};
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		let (events, rx) = mpsc::channel();
+		let (requests, commands) = mpsc::channel();
+		app.mode = Mode::Devices;
+		app.session = Some(Session {
+			events: rx,
+			requests,
+		});
+		let peers = |names: [&str; 3]| {
+			let text: String = names
+				.into_iter()
+				.map(|name| {
+					let number = match name {
+						"Phone" => 3,
+						"Laptop" => 4,
+						_ => 2,
+					};
+					format!("{name} {number} {}\n", STANDARD.encode([number; 32]))
+				})
+				.collect();
+			Event::Devices(backend::devices(&text).unwrap())
+		};
+		events.send(peers(["PC", "Phone", "Laptop"])).unwrap();
+		frame(&ctx, &mut app, vec![]);
+		let hover = RawInput {
+			screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(456., 330.))),
+			events: vec![Input::PointerMoved(pos2(59., 107.))],
+			..Default::default()
+		};
+		let output = ctx.run(hover, |ctx| app.screen(ctx));
+		let pencil = output
+			.shapes
+			.iter()
+			.find_map(|s| match &s.shape {
+				Shape::Text(t) if t.galley.text() == "\u{e70f}" => {
+					Some(t.visual_bounding_rect().center())
+				}
+				_ => None,
+			})
+			.expect("pencil appears beside PC");
+		let name = output
+			.shapes
+			.iter()
+			.find_map(|s| match &s.shape {
+				Shape::Text(t) if t.galley.text() == "PC" => Some(t.visual_bounding_rect()),
+				_ => None,
+			})
+			.unwrap();
+		assert!((15.0..21.0).contains(&(pencil.x - name.right())));
+		click(&ctx, &mut app, pencil);
+		assert!(matches!(&app.page, Page::Rename(_, name) if name=="PC"));
+		frame(&ctx, &mut app, vec![Input::Text("Desktop".into())]);
+		click(&ctx, &mut app, pos2(320., 277.));
+		assert!(
+			matches!(commands.try_recv(),Ok(Request::Rename(d,name)) if d.name=="PC" && name=="Desktop")
+		);
+		events.send(peers(["Desktop", "Phone", "Laptop"])).unwrap();
+		frame(&ctx, &mut app, vec![]);
+		let drag = |app: &mut Installer, from: Pos2, to: Pos2| {
+			let button = |pos, pressed| Input::PointerButton {
+				pos,
+				pressed,
+				button: PointerButton::Primary,
+				modifiers: Modifiers::NONE,
+			};
+			frame(&ctx, app, vec![Input::PointerMoved(from)]);
+			frame(&ctx, app, vec![button(from, true)]);
+			frame(&ctx, app, vec![Input::PointerMoved(to)]);
+			assert!(commands.try_recv().is_err());
+			frame(&ctx, app, vec![button(to, false)]);
+		};
+		for x in [49., 60., 135., 185.] {
+			drag(&mut app, pos2(x, 107.), pos2(x, 191.));
+			assert!(commands.try_recv().is_err() && app.profiles.movement.is_none());
+		}
+		drag(&mut app, pos2(46., 107.), pos2(60., 191.));
+		assert!(matches!(commands.try_recv(),Ok(Request::MoveBefore(d,None)) if d.name=="Desktop"));
+		events.send(peers(["Phone", "Laptop", "Desktop"])).unwrap();
+		frame(&ctx, &mut app, vec![]);
+		drag(&mut app, pos2(41., 191.), pos2(185., 107.));
+		assert!(
+			matches!(commands.try_recv(),Ok(Request::MoveBefore(d,Some(target))) if d.name=="Desktop" && target.name=="Phone")
+		);
+		events.send(peers(["Desktop", "Phone", "Laptop"])).unwrap();
+		frame(&ctx, &mut app, vec![]);
+		drag(&mut app, pos2(41., 107.), pos2(60., 280.));
+		assert!(commands.try_recv().is_err());
+		for _ in 0..10 {
+			frame(&ctx, &mut app, vec![]);
+		}
+		click(&ctx, &mut app, pos2(355., 107.));
+		assert!(matches!(commands.try_recv(),Ok(Request::Export(d)) if d.name=="Desktop"));
+	}
+
+	#[test]
+	fn indicator_tracks_pointer_while_neighbors_slide_and_escape_restores_order() {
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		app.mode = Mode::Devices;
+		app.devices = Some(
+			backend::devices(concat!(
+				"PC 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+				"Phone 3 AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n",
+			))
+			.unwrap(),
+		);
+		let mut draw = |time: f64, events| {
+			let raw = RawInput {
+				screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(456., 330.))),
+				time: Some(time),
+				events,
+				..Default::default()
+			};
+			let output = ctx.run(raw, |ctx| app.screen(ctx));
+			let bar = |color| {
+				output
+					.shapes
+					.iter()
+					.find_map(|s| match &s.shape {
+						Shape::Rect(r) if r.fill == color => Some(r.rect.center()),
+						_ => None,
+					})
+					.unwrap()
+			};
+			(
+				bar(PROFILE_COLORS[0]),
+				bar(PROFILE_COLORS[1]),
+				output.platform_output.cursor_icon,
+			)
+		};
+		let (first, second, _) = draw(0., vec![]);
+		let start = first + vec2(-5., 12.);
+		let pointer = start + vec2(18., 32.);
+		let button = |pos, pressed| Input::PointerButton {
+			pos,
+			pressed,
+			button: PointerButton::Primary,
+			modifiers: Modifiers::NONE,
+		};
+		assert_eq!(
+			draw(0.01, vec![Input::PointerMoved(start)]).2,
+			CursorIcon::Grab
+		);
+		draw(0.02, vec![button(start, true)]);
+		draw(0.04, vec![Input::PointerMoved(pointer)]);
+		let (moving, neighbor, cursor) = draw(0.10, vec![]);
+		assert_eq!(cursor, CursorIcon::Grabbing);
+		assert_eq!(moving, first + vec2(0., 32.));
+		assert!(first.y < neighbor.y && neighbor.y < second.y);
+		assert_eq!(draw(0.20, vec![]).1, first);
+		draw(
+			0.21,
+			vec![Input::Key {
+				key: Key::Escape,
+				physical_key: Some(Key::Escape),
+				pressed: true,
+				repeat: false,
+				modifiers: Modifiers::NONE,
+			}],
+		);
+		draw(0.22, vec![button(pointer, false)]);
+		let (pc, phone, _) = draw(0.40, vec![]);
+		assert_eq!((pc, phone), (first, second));
+		assert!(app.profiles.movement.is_none() && app.profiles.lifted.is_none());
+	}
+
+	#[test]
+	fn dragging_to_the_edge_scrolls_past_visible_rows() {
+		use base64::{engine::general_purpose::STANDARD, Engine};
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		let (_events, rx) = mpsc::channel();
+		let (requests, commands) = mpsc::channel();
+		app.mode = Mode::Devices;
+		app.session = Some(Session {
+			events: rx,
+			requests,
+		});
+		let rows: String = (2..12)
+			.map(|n| format!("PC{n} {n} {}\n", STANDARD.encode([n; 32])))
+			.collect();
+		app.devices = Some(backend::devices(&rows).unwrap());
+		let start = pos2(41., 107.);
+		let edge = pos2(60., 209.);
+		let button = |pos, pressed| Input::PointerButton {
+			pos,
+			pressed,
+			button: PointerButton::Primary,
+			modifiers: Modifiers::NONE,
+		};
+		frame(&ctx, &mut app, vec![Input::PointerMoved(start)]);
+		frame(&ctx, &mut app, vec![button(start, true)]);
+		frame(&ctx, &mut app, vec![Input::PointerMoved(edge)]);
+		for _ in 0..40 {
+			frame(&ctx, &mut app, vec![]);
+		}
+		assert!(commands.try_recv().is_err());
+		frame(&ctx, &mut app, vec![button(edge, false)]);
+		match commands.try_recv().unwrap() {
+			Request::MoveBefore(d, next) => {
+				assert_eq!(d.name, "PC2");
+				assert!(next.is_none_or(|peer| peer.number > 5));
+			}
+			_ => panic!("Expected a move"),
 		}
 	}
 

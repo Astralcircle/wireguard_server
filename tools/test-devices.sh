@@ -27,8 +27,14 @@ app() { bash /tmp/install.sh vpn.example 51820 "$1"; }
 clients=/etc/wireguard/clients
 conf=/etc/wireguard/wg-personal.conf
 iptables-save | grep '^-A' >"$tmp/rules" || true
-app install >"$tmp/out" <<<'add Phone'
-[[ $(grep -c ^PVPN_LIST: "$tmp/out") == 2 ]]
+app install >"$tmp/out" </dev/null
+grep -qx 'PVPN_LIST:' "$tmp/out"
+[[ -z $(wg show wg-personal peers) && -z $(ls -A "$clients") ]]
+app list >"$tmp/out" <<EOF
+add VPN
+add Phone
+EOF
+[[ $(grep -c ^PVPN_LIST: "$tmp/out") == 3 ]]
 [[ $(wg show wg-personal peers | wc -l) == 2 ]]
 [[ $(stat -c %a "$clients/Phone.conf") == 600 ]]
 [[ $(stat -c %a "$clients") == 700 ]]
@@ -51,6 +57,42 @@ done
 [[ $(wg show wg-personal latest-handshakes | awk '$2>0' | wc -l) == 2 ]]
 echo 'Both peer handshakes confirmed'
 if app install; then exit 1; fi
+cp "$clients/Phone.conf" "$tmp/original"
+app list >"$tmp/out" <<EOF
+rename Phone $first Invalid
+rename Phone $phone vpn
+rename Phone $phone ../bad
+rename Phone $phone CON
+move Phone $phone $phone
+rename Phone $phone Mobile
+rename Mobile $phone mobile
+move mobile $phone $first
+EOF
+[[ $(grep -c ^PVPN_ERROR: "$tmp/out") == 5 ]]
+[[ ! -e $clients/Phone.conf && ! -e $clients/Mobile.conf ]]
+cmp "$tmp/original" "$clients/mobile.conf"
+app list </dev/null | sed -n 's/^PVPN_LIST://p' | base64 -d >"$tmp/peers"
+[[ $(cat "$tmp/peers") == "$(printf 'mobile 3 %s\nVPN 2 %s' "$phone" "$first")" ]]
+app list >"$tmp/out" <<EOF
+export mobile $phone
+move mobile $phone end
+rename mobile $phone Phone
+EOF
+grep '^PVPN_PROFILE:' "$tmp/out" | cut -d: -f2 | base64 -d | cmp - "$tmp/original"
+grep '^PVPN_LIST:' "$tmp/out" | tail -1 | cut -d: -f2 | base64 -d >"$tmp/peers"
+[[ $(cat "$tmp/peers") == "$(printf 'VPN 2 %s\nPhone 3 %s' "$first" "$phone")" ]]
+[[ $(wg show wg-personal latest-handshakes | awk '$2>0' | wc -l) == 2 ]]
+echo 'Rename and reorder persisted without disconnecting clients'
+cat >"$tmp/mv" <<'EOF'
+#!/bin/bash
+if [[ $2 == /etc/wireguard/wg-personal.conf ]]; then exit 1; fi
+exec /usr/bin/mv "$@"
+EOF
+chmod +x "$tmp/mv"
+if app list <<<"rename Phone $phone Tablet"; then exit 1; fi
+[[ ! -e $clients/Tablet.conf ]]
+cmp "$tmp/original" "$clients/Phone.conf"
+rm "$tmp/mv"
 app list >"$tmp/out" <<EOF
 add phone
 add ../bad
@@ -97,6 +139,9 @@ add Laptop
 EOF
 grep -qx 'PVPN_LIST:' "$tmp/out"
 grep -q '10.77.31.2/32' "$clients/Laptop.conf"
+app uninstall
+[[ ! -e $conf && ! -e $clients && ! -e /etc/wireguard/.personal-state ]]
+app install </dev/null >"$tmp/out"
 app uninstall
 [[ ! -e $conf && ! -e $clients && ! -e /etc/wireguard/.personal-state ]]
 iptables-save | grep '^-A' >"$tmp/after" || true

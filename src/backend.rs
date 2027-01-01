@@ -124,6 +124,8 @@ pub struct Device {
 
 pub enum Request {
 	Add(String),
+	Rename(Device, String),
+	MoveBefore(Device, Option<Device>),
 	Remove(Device),
 	Export(Device),
 }
@@ -132,7 +134,14 @@ impl Request {
 	fn line(&self) -> Result<String> {
 		Ok(match self {
 			Self::Add(name) if valid_name(name) => format!("add {name}"),
-			Self::Add(_) => return Err("Invalid device name".into()),
+			Self::Rename(d, name) if valid_name(name) => {
+				format!("rename {} {} {name}", d.name, d.key)
+			}
+			Self::Add(_) | Self::Rename(_, _) => return Err("Invalid device name".into()),
+			Self::MoveBefore(d, before) => {
+				let target = before.as_ref().map_or("end", |peer| peer.key.as_str());
+				format!("move {} {} {target}", d.name, d.key)
+			}
 			Self::Remove(d) => format!("remove {} {}", d.name, d.key),
 			Self::Export(d) => format!("export {} {}", d.name, d.key),
 		})
@@ -538,6 +547,20 @@ mod tests {
 		let Event::Devices(mut peers) = rx.recv().unwrap() else {
 			panic!()
 		};
+		let phone = peers[0].clone();
+		assert_eq!(
+			Request::Rename(phone.clone(), "Work".into())
+				.line()
+				.unwrap(),
+			format!("rename Phone {key} Work")
+		);
+		assert!(Request::Rename(phone.clone(), "foo\nlist".into())
+			.line()
+			.is_err());
+		assert_eq!(
+			Request::MoveBefore(phone, None).line().unwrap(),
+			format!("move Phone {key} end")
+		);
 		assert_eq!(
 			Request::Remove(peers.pop().unwrap()).line().unwrap(),
 			format!("remove Phone {key}")

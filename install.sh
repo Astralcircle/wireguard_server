@@ -45,8 +45,13 @@ devices() {
 }
 list() {
     local data
-    data=$(devices | sort -k2,2n | base64 -w0)
+    data=$(devices | base64 -w0)
     reply LIST "$data"
+}
+
+validate_name() {
+    [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$ ]] || reject 'Invalid device name'
+    [[ ! ${1^^} =~ ^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$ ]] || reject 'Reserved Windows file name'
 }
 
 rule() {
@@ -118,9 +123,8 @@ install_vpn() {
     chmod 700 "$base"
     tmp=$(mktemp -d "$base/.personal.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
-    progress "Creating the server and first device"
+    progress "Creating the VPN server"
     server=$(wg genkey)
-    server_pub=$(wg pubkey <<<"$server")
     cat >"$tmp/wg-personal.conf" <<EOF
 $marker
 # Endpoint = $endpoint:$port
@@ -137,17 +141,15 @@ EOF
         rule filter FORWARD -i "$wan" -o %i -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
         rule nat POSTROUTING -s "$subnet" -o "$wan" -j MASQUERADE
     } >>"$tmp/wg-personal.conf"
-    new_peer VPN 2 "$endpoint:$port"
     wg-quick strip "$tmp/wg-personal.conf"
     printf 'tools=%s\nforward=%s\n' "$tools" "$(sysctl -n net.ipv4.ip_forward)" >"$tmp/state"
     mkdir -m 700 "$clients"
     trap 'systemctl disable --now "$unit" || true
           restore_forwarding
-          rm -f "$conf" "$clients/VPN.conf" "$state"
+          rm -f "$conf" "$state"
           rmdir "$clients"
           rm -rf "$tmp"' EXIT
     mv "$tmp/state" "$state"
-    mv "$tmp/client.conf" "$clients/VPN.conf"
     mv "$tmp/wg-personal.conf" "$conf"
     progress "Starting WireGuard"
     systemctl enable --now "$unit" || die "Check journalctl -u $unit -n 40"
@@ -188,6 +190,51 @@ rollback() {
     rm -rf "$tmp"
 }
 
+# The order of the peer blocks is the display order. Moving a block or
+# changing its label never needs a live WireGuard configuration update.
+move_peer() {
+    [[ $target == end || $target =~ ^[A-Za-z0-9+/]{43}=$ ]] || reject 'Invalid destination'
+    awk -v source="$key" -v before="$target" '
+        BEGIN { RS=""; ORS="\n\n" }
+        NR == 1 { print; next }
+        index($0, "\nPublicKey = " source "\n") { moving=$0; next }
+        {
+            if (index($0, "\nPublicKey = " before "\n")) insert=count+1
+            blocks[++count]=$0
+        }
+        END {
+            if (before == "end") insert=count+1
+            if (!insert || !moving) exit 1
+            for (i=1; i<=count+1; i++) {
+                if (i==insert) print moving
+                if (i<=count) print blocks[i]
+            }
+        }' "$conf" >"$tmp/wg-personal.conf" || reject 'Reconnect to load the updated device list'
+    mv "$tmp/wg-personal.conf" "$conf"
+}
+
+rename_peer() {
+    validate_name "$target"
+    [[ $target != "$name" ]] || return 0
+    local destination=$clients/$target.conf peers=$1
+    if [[ -e $destination || -L $destination ]] || grep -i "^$target " <<<"$peers" | grep -qv "^$name "; then
+        reject 'That device name is already in use'
+    fi
+    awk -v src="$name" -v dst="$target" '
+        $0 == "# Device = " src { $0="# Device = " dst; changed++ }
+        { print }
+        END { if (changed!=1) exit 1 }' "$conf" >"$tmp/wg-personal.conf"
+    # Keep both names pointing to the same file until the config rename commits.
+    ln "$profile" "$destination"
+    trap 'if [[ -f $tmp/wg-personal.conf ]]; then
+              rm -f "$clients/$target.conf"
+          else
+              rm -f "$profile"
+          fi
+          rm -rf "$tmp"' EXIT
+    mv "$tmp/wg-personal.conf" "$conf" || die 'Could not save the new device name'
+}
+
 change_peer() {
     local peers number address
     peers=$(devices)
@@ -197,7 +244,7 @@ change_peer() {
         number=$(awk '{used[$2]=1} END {for(i=2;i<=254;i++) if(!used[i]) {print i; break}}' <<<"$peers")
         [[ -n $number ]] || reject 'All 253 device addresses are in use'
     else
-        if [[ ! -f $profile ]] || ! awk -v n="$name" -v k="$key" '$1==n && $3==k {found=1} END {exit !found}' <<<"$peers"; then
+        if [[ ! -f $profile ]] || ! awk -v n="$name" -v k="$key" '"@"$1=="@"n && $3==k {found=1} END {exit !found}' <<<"$peers"; then
             reject 'Reconnect to load the updated device list'
         fi
         if [[ $action == export ]]; then
@@ -209,6 +256,10 @@ change_peer() {
     fi
     tmp=$(mktemp -d "$base/.personal.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
+    case $action in
+        rename) rename_peer "$peers"; list; return ;;
+        move) move_peer; list; return ;;
+    esac
     cp "$conf" "$tmp/backup.conf"
     wg-quick strip "$conf" >"$tmp/backup.stripped"
     if [[ $action == add ]]; then
@@ -242,10 +293,9 @@ run() (
         install) install_vpn ;;
         uninstall) uninstall_vpn ;;
         list) managed; list ;;
-        add|remove|export)
+        add|remove|export|rename|move)
             managed
-            [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$ ]] || reject 'Invalid device name'
-            [[ ! ${name^^} =~ ^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$ ]] || reject 'Reserved Windows file name'
+            validate_name "$name"
             profile=$clients/$name.conf
             change_peer ;;
         *) die 'Invalid device request' ;;
@@ -255,9 +305,9 @@ run() (
 [[ $action == install || $action == list || $action == uninstall ]] || die 'Invalid action'
 run </dev/null
 if [[ $action != uninstall ]]; then
-    while read -r action name key; do
+    while read -r action name key target; do
         case $action in
-            list|add|remove|export) run </dev/null ;;
+            list|add|remove|export|rename|move) run </dev/null ;;
             quit) break ;;
             *) die 'Invalid device request' ;;
         esac
