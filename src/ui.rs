@@ -120,6 +120,18 @@ enum RowAction {
 	Move(Request),
 }
 
+fn action_clicked(mut button: Response, hint: &str) -> bool {
+	// egui anchors tooltips at the left edge after an invisible sizing pass.
+	if button.hovered() {
+		let id = egui::containers::next_tooltip_id(&button.ctx, button.id);
+		if let Some(size) = AreaState::load(&button.ctx, id).and_then(|area| area.size) {
+			button.rect =
+				Rect::from_center_size(button.rect.center(), vec2(size.x, button.rect.height()));
+		}
+	}
+	button.on_hover_text(hint).clicked()
+}
+
 fn profile_row(ui: &mut Ui, device: &Device, lifted: bool) -> (Option<RowAction>, Rect) {
 	let rect = ui.max_rect();
 	let mut action = None;
@@ -178,7 +190,7 @@ fn profile_row(ui: &mut Ui, device: &Device, lifted: bool) -> (Option<RowAction>
 			FontId::proportional(13.),
 			if edit.hovered() { INK } else { SUB },
 		);
-		if edit.on_hover_text("Rename device").clicked() {
+		if action_clicked(edit, "Rename device") {
 			action = Some(RowAction::Rename(device.clone()));
 		}
 	}
@@ -192,27 +204,18 @@ fn profile_row(ui: &mut Ui, device: &Device, lifted: bool) -> (Option<RowAction>
 		.selectable(false),
 	);
 	ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-		if ui
-			.button(RichText::new("\u{e74d}").color(ERROR))
-			.on_hover_text("Revoke access")
-			.clicked()
-		{
+		if action_clicked(
+			ui.button(RichText::new("\u{e74d}").color(ERROR)),
+			"Revoke access",
+		) {
 			action = Some(RowAction::Revoke(device.clone()));
 		}
 		ui.add_space(6.);
-		if ui
-			.button("QR")
-			.on_hover_text("Show private QR code")
-			.clicked()
-		{
+		if action_clicked(ui.button("QR"), "Show private QR code") {
 			action = Some(RowAction::Export(device.clone(), true));
 		}
 		ui.add_space(6.);
-		if ui
-			.button("\u{e896}  Save")
-			.on_hover_text("Save private .conf file")
-			.clicked()
-		{
+		if action_clicked(ui.button("\u{e896}  Save"), "Save private .conf file") {
 			action = Some(RowAction::Export(device.clone(), false));
 		}
 	});
@@ -1471,6 +1474,56 @@ mod tests {
 			}
 			let center = (list.unwrap().bottom() + button.unwrap().top()) / 2.;
 			assert!((status.unwrap().center().y - center).abs() <= 1.5);
+		}
+	}
+
+	#[test]
+	fn action_tooltips_center_under_their_buttons() {
+		for hint in [
+			"Save private .conf file",
+			"Show private QR code",
+			"Revoke access",
+			"Rename device",
+		] {
+			let ctx = Context::default();
+			configure(&ctx);
+			let mut button = Rect::NOTHING;
+			let mut tooltip = None;
+			for i in 0..8 {
+				let raw = RawInput {
+					screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(456., 330.))),
+					time: Some(i as f64 * 0.25),
+					events: if i == 1 {
+						vec![Input::PointerMoved(button.center())]
+					} else {
+						vec![]
+					},
+					..Default::default()
+				};
+				let output = ctx.run(raw, |ctx| {
+					CentralPanel::default().show(ctx, |ui| {
+						let r = ui.put(
+							Rect::from_center_size(pos2(230., 100.), vec2(60., 28.)),
+							Button::new("Save"),
+						);
+						button = r.rect;
+						action_clicked(r, hint);
+					});
+				});
+				for s in output.shapes {
+					if let Shape::Text(t) = s.shape {
+						if t.galley.text() == hint {
+							tooltip = Some(t.visual_bounding_rect());
+						}
+					}
+				}
+			}
+			let tooltip = tooltip.expect(hint);
+			assert!(tooltip.top() > button.bottom());
+			assert!(
+				(tooltip.center().x - button.center().x).abs() < 2.,
+				"{hint}: {tooltip:?} {button:?}"
+			);
 		}
 	}
 
