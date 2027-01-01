@@ -16,7 +16,11 @@ const LINE: Color32 = Color32::from_gray(51);
 const INK: Color32 = Color32::from_gray(240);
 const SUB: Color32 = Color32::from_gray(171);
 const ERROR: Color32 = Color32::from_rgb(255, 155, 148);
-const DEVICE_MESSAGE: f32 = 46.;
+const DEVICE_MESSAGE: f32 = 49.;
+const CONTENT_INSET: i8 = 18;
+const ACTION_HEIGHT: f32 = 38.;
+const TAB_INSET: f32 = 8.;
+const TAB_HEIGHT: f32 = 32.;
 const ROW_PADDING: f32 = 5.;
 const ROW_HEIGHT: f32 = 42.;
 const PENCIL_SPACE: f32 = 28.;
@@ -101,9 +105,70 @@ fn configure(ctx: &Context) {
 	});
 }
 
-fn medium(text: &str, size: f32) -> RichText {
-	RichText::new(text).font(FontId::new(size, FontFamily::Name("medium".into())))
+fn medium_font(size: f32) -> FontId {
+	FontId::new(size, FontFamily::Name("medium".into()))
 }
+
+fn medium(text: &str, size: f32) -> RichText {
+	RichText::new(text).font(medium_font(size))
+}
+
+// Segoe UI and the symbol font have different baselines. Center the visible
+// glyphs independently, keeping the icon and caption together as one unit.
+fn control(label: &str, font: FontId, color: Color32) -> impl Widget + '_ {
+	move |ui: &mut Ui| {
+		let (symbol, caption) = label.split_once("  ").unwrap_or(("", label));
+		let size = font.size;
+		let text = ui.painter().layout_no_wrap(caption.into(), font, color);
+		let icon = (!symbol.is_empty()).then(|| {
+			ui.painter()
+				.layout_no_wrap(symbol.into(), FontId::proportional(size), color)
+		});
+		let prefix = icon.as_ref().map_or(0., |g| g.mesh_bounds.width() + 8.);
+		let width = prefix + text.mesh_bounds.width();
+		let (rect, response) =
+			ui.allocate_at_least(vec2((width + 20.).ceil(), 26.), Sense::click());
+		response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), caption));
+		if response.hovered() {
+			ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+		}
+		let style = ui.style().interact(&response);
+		ui.painter().rect(
+			rect,
+			style.corner_radius,
+			style.weak_bg_fill,
+			style.bg_stroke,
+			StrokeKind::Inside,
+		);
+		let left = rect.center() - vec2(width / 2., 0.);
+		if let Some(icon) = icon {
+			ui.painter()
+				.galley(left - icon.mesh_bounds.left_center().to_vec2(), icon, color);
+		}
+		ui.painter().galley(
+			left + vec2(prefix, 0.) - text.mesh_bounds.left_center().to_vec2(),
+			text,
+			color,
+		);
+		response
+	}
+}
+
+fn row_label(ui: &mut Ui, text: RichText) -> Response {
+	let (_, galley, response) = Label::new(text)
+		.selectable(false)
+		.truncate()
+		.layout_in_ui(ui);
+	response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), galley.text()));
+	let pos = response.rect.left_center() - galley.mesh_bounds.left_center().to_vec2();
+	ui.painter().galley(pos, galley.clone(), INK);
+	if galley.elided {
+		response.on_hover_text(galley.text())
+	} else {
+		response
+	}
+}
+
 fn row<R>(ui: &mut Ui, height: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
 	ui.allocate_ui_with_layout(
 		vec2(ui.available_width(), height),
@@ -166,11 +231,7 @@ fn profile_row(ui: &mut Ui, device: &Device, lifted: bool) -> (Option<RowAction>
 	let label = ui
 		.allocate_ui(vec2(width, 20.), |ui| {
 			ui.set_width(width);
-			ui.add(
-				Label::new(medium(&device.name, 14.))
-					.selectable(false)
-					.truncate(),
-			)
+			row_label(ui, medium(&device.name, 14.))
 		})
 		.inner;
 	let pencil = Rect::from_center_size(
@@ -184,39 +245,45 @@ fn profile_row(ui: &mut Ui, device: &Device, lifted: bool) -> (Option<RowAction>
 		let edit = ui
 			.interact(pencil, ui.id().with("rename"), Sense::click())
 			.on_hover_cursor(CursorIcon::PointingHand);
-		ui.painter().text(
-			pencil.center(),
-			Align2::CENTER_CENTER,
-			"\u{e70f}",
-			FontId::proportional(13.),
-			if edit.hovered() { INK } else { SUB },
+		let color = if edit.hovered() { INK } else { SUB };
+		let icon = ui
+			.painter()
+			.layout_no_wrap("\u{e70f}".into(), FontId::proportional(13.), color);
+		ui.painter().galley(
+			pencil.center() - icon.mesh_bounds.center().to_vec2(),
+			icon,
+			color,
 		);
 		if action_clicked(edit, "Rename device") {
 			action = Some(RowAction::Rename(device.clone()));
 		}
 	}
 	ui.add_space(PENCIL_SPACE);
-	ui.add(
-		Label::new(
-			RichText::new(format!("10.77.31.{}", device.number))
-				.size(13.)
-				.color(SUB),
-		)
-		.selectable(false),
+	row_label(
+		ui,
+		RichText::new(format!("10.77.31.{}", device.number))
+			.size(13.)
+			.color(SUB),
 	);
 	ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
 		if action_clicked(
-			ui.button(RichText::new("\u{e74d}").color(ERROR)),
+			ui.add(control("\u{e74d}", FontId::proportional(13.), ERROR)),
 			"Revoke access",
 		) {
 			action = Some(RowAction::Revoke(device.clone()));
 		}
 		ui.add_space(6.);
-		if action_clicked(ui.button("QR"), "Show private QR code") {
+		if action_clicked(
+			ui.add(control("QR", FontId::proportional(13.), INK)),
+			"Show private QR code",
+		) {
 			action = Some(RowAction::Export(device.clone(), true));
 		}
 		ui.add_space(6.);
-		if action_clicked(ui.button("\u{e896}  Save"), "Save private .conf file") {
+		if action_clicked(
+			ui.add(control("\u{e896}  Save", FontId::proportional(13.), INK)),
+			"Save private .conf file",
+		) {
 			action = Some(RowAction::Export(device.clone(), false));
 		}
 	});
@@ -409,8 +476,17 @@ fn field(
 ) -> Response {
 	ui.allocate_ui_with_layout(vec2(width, 60.), Layout::top_down(Align::Min), |ui| {
 		ui.set_width(width);
-		ui.label(medium(label, 13.).color(Color32::from_gray(206)));
-		ui.add_space(6.);
+		let (heading, _) = ui.allocate_exact_size(vec2(width, 16.), Sense::hover());
+		let color = Color32::from_gray(206);
+		let title = ui
+			.painter()
+			.layout_no_wrap(label.into(), medium_font(13.), color);
+		ui.painter().galley(
+			heading.left_center() - title.mesh_bounds.left_center().to_vec2(),
+			title,
+			color,
+		);
+		ui.add_space(8.);
 		let response = ui.add(
 			TextEdit::singleline(value)
 				.id_salt(id)
@@ -453,11 +529,12 @@ fn primary(ui: &mut Ui, label: &str, danger: bool) -> Response {
 				Color32::from_gray(normal)
 			};
 			style.bg_stroke = Stroke::NONE;
+			style.corner_radius = CornerRadius::same(7);
 			style.fg_stroke = Stroke::new(1_f32, BASE);
 		}
 		ui.add_sized(
-			vec2(ui.available_width(), 38.),
-			Button::new(medium(label, 14.).color(BASE)).corner_radius(7),
+			vec2(ui.available_width(), ACTION_HEIGHT),
+			control(label, medium_font(14.), BASE),
 		)
 	})
 	.inner
@@ -566,27 +643,30 @@ impl Installer {
 		self.status = message;
 	}
 	fn tabs(&mut self, ui: &mut Ui) {
-		row(ui, 46., |ui| {
-			ui.set_min_height(46.);
+		let height = TAB_HEIGHT + 2. * TAB_INSET;
+		row(ui, height, |ui| {
+			ui.set_min_height(height);
 			let tabs = [
 				(Mode::Install, "\u{e896}  Install"),
 				(Mode::Devices, "\u{e772}  Devices"),
 				(Mode::Uninstall, "\u{e74d}  Uninstall"),
 			];
-			let inset = 8.;
 			let gap = 4.;
 			let count = tabs.len() as f32;
-			let width = (ui.available_width() - 2. * inset - gap * (count - 1.)) / count;
-			ui.add_space(inset);
+			let width = (ui.available_width() - 2. * TAB_INSET - gap * (count - 1.)) / count;
+			ui.add_space(TAB_INSET);
 			ui.add_enabled_ui(!self.busy, |ui| {
 				ui.spacing_mut().item_spacing.x = gap;
+				let w = &mut ui.visuals_mut().widgets;
+				for style in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+					style.bg_stroke = Stroke::NONE;
+				}
 				for (mode, label) in tabs {
 					let active = self.mode == mode;
 					ui.visuals_mut().widgets.inactive.weak_bg_fill =
 						if active { Color32::from_gray(49) } else { CARD };
-					let btn = Button::new(medium(label, 13.).color(if active { INK } else { SUB }))
-						.stroke(Stroke::NONE);
-					if ui.add_sized(vec2(width, 31.), btn).clicked() && !active {
+					let btn = control(label, medium_font(13.), if active { INK } else { SUB });
+					if ui.add_sized(vec2(width, TAB_HEIGHT), btn).clicked() && !active {
 						self.mode = mode;
 						self.reset();
 						ui.ctx().request_discard("tab changed");
@@ -594,7 +674,8 @@ impl Installer {
 				}
 			});
 		});
-		ui.separator();
+		let (divider, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), Sense::hover());
+		ui.painter().rect_filled(divider, 0, LINE);
 	}
 	fn start(&mut self, ctx: &Context) {
 		let cfg = match Settings::parse(self.fields.clone(), self.mode) {
@@ -705,8 +786,7 @@ impl Installer {
 	fn confirmation(&mut self, ui: &mut Ui) {
 		let dialog = self.confirmation.as_mut().unwrap();
 		let mut answer = None;
-		Frame::new().inner_margin(20).show(ui, |ui| {
-			ui.add_space(8.);
+		Frame::new().inner_margin(CONTENT_INSET).show(ui, |ui| {
 			ui.label(medium(dialog.title, 19.).color(INK));
 			ui.add_space(14.);
 			let mut enter = false;
@@ -733,11 +813,14 @@ impl Installer {
 						ui.label(RichText::new(&dialog.text).size(14.).color(SUB));
 					});
 			}
-			ui.add_space((ui.available_height() - 38.).max(12.));
-			row(ui, 38., |ui| {
+			ui.add_space((ui.available_height() - ACTION_HEIGHT).max(12.));
+			row(ui, ACTION_HEIGHT, |ui| {
 				let width = (ui.available_width() - 10.) / 2.;
 				if ui
-					.add_sized(vec2(width, 38.), Button::new(medium("Cancel", 14.)))
+					.add_sized(
+						vec2(width, ACTION_HEIGHT),
+						control("Cancel", medium_font(14.), INK),
+					)
 					.clicked()
 				{
 					answer = Some(false);
@@ -818,7 +901,8 @@ impl Installer {
 				.show(ui, |ui| {
 					ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_gray(43);
 					let peers = self.devices.as_ref().unwrap();
-					let list_height = (ui.available_height() - 38. - DEVICE_MESSAGE).max(84.);
+					let list_height =
+						(ui.available_height() - ACTION_HEIGHT - DEVICE_MESSAGE).max(84.);
 					ScrollArea::vertical()
 						.drag_to_scroll(false)
 						.auto_shrink([false, false])
@@ -928,10 +1012,13 @@ impl Installer {
 		self.message(ui);
 		let mut cancel = false;
 		ui.add_enabled_ui(!self.busy, |ui| {
-			row(ui, 38., |ui| {
+			row(ui, ACTION_HEIGHT, |ui| {
 				let width = (ui.available_width() - 10.) / 2.;
 				cancel = ui
-					.add_sized(vec2(width, 38.), Button::new(medium("Cancel", 14.)))
+					.add_sized(
+						vec2(width, ACTION_HEIGHT),
+						control("Cancel", medium_font(14.), INK),
+					)
 					.clicked();
 				ui.add_space(10.);
 				let label = if danger {
@@ -984,41 +1071,48 @@ impl Installer {
 		} else {
 			(pixels * 0.9).round()
 		} / ppp;
-		let spare = (bounds.height() - side - 65.).max(0.);
-		let gap = 6. + (spare / 5.).min(6.);
-		let button_height = 27. + (spare / 3.).min(9.);
-		let center = bounds.center() - vec2(0., (button_height + gap - 20.) / 2.);
+		let title = ui
+			.painter()
+			.layout_no_wrap(name.clone(), medium_font(15.), INK);
+		let title_height = title.mesh_bounds.height();
+		let spare = bounds.height() - side - title_height;
+		let button_height = (spare - 40.).clamp(27., 36.);
+		// Split the space into four equal gaps, keeping the group compact in tall windows.
+		let gap = ((spare - button_height) / 4.).min(16.);
+		let center = bounds.center() + vec2(0., (title_height - button_height) / 2.);
 		let origin = ((center.to_vec2() - Vec2::splat(side / 2.)) * ppp).round() / ppp;
 		let qr = Rect::from_min_size(origin.to_pos2(), Vec2::splat(side));
-		ui.painter().text(
-			qr.center_top() - vec2(0., gap + 9.),
-			Align2::CENTER_CENTER,
-			name,
-			FontId::new(15., FontFamily::Name("medium".into())),
+		let title_center = qr.center_top() - vec2(0., gap + title_height / 2.);
+		ui.painter().galley(
+			title_center - title.mesh_bounds.center().to_vec2(),
+			title,
 			INK,
 		);
 		ui.put(qr, Image::new((texture.id(), qr.size())).corner_radius(10));
 		let button =
 			Rect::from_min_size(qr.left_bottom() + vec2(0., gap), vec2(side, button_height));
-		if ui.put(button, Button::new(medium("Close", 14.))).clicked() {
+		if ui
+			.put(button, control("Close", medium_font(14.), INK))
+			.clicked()
+		{
 			self.page = Page::List;
 			ui.ctx().request_discard("hide QR");
 		}
 	}
 	fn message(&self, ui: &mut Ui) {
 		let list = self.devices.is_some() && matches!(self.page, Page::List);
+		let height = (ui.available_height() - ACTION_HEIGHT).max(20.);
 		if self.devices.is_some() && !list && self.status.is_empty() {
-			ui.add_space(50.);
+			ui.add_space(height);
 			return;
 		}
-		row(ui, if list { DEVICE_MESSAGE } else { 50. }, |ui| {
-			if list {
-				ui.set_min_height(DEVICE_MESSAGE);
-			}
+		row(ui, height, |ui| {
+			ui.set_min_height(height);
 			if self.busy {
 				spinner(ui);
 			} else {
-				ui.label(
+				row_label(
+					ui,
 					RichText::new(if self.error { "\u{e7ba}" } else { "\u{e946}" })
 						.size(14.)
 						.color(if self.error { ERROR } else { SUB }),
@@ -1036,14 +1130,15 @@ impl Installer {
 			} else {
 				"Use root or a sudo account on Debian or Ubuntu"
 			};
-			ui.add(
-				Label::new(RichText::new(msg).size(13.).color(if self.error {
-					ERROR
-				} else {
-					SUB
-				}))
-				.truncate(),
-			);
+			let text = RichText::new(msg)
+				.size(13.)
+				.color(if self.error { ERROR } else { SUB });
+			if self.status.is_empty() {
+				row_label(ui, text);
+			} else {
+				// Keep server messages selectable for copying.
+				ui.add(Label::new(text).truncate());
+			}
 		});
 	}
 	fn setup(&mut self, ui: &mut Ui) {
@@ -1052,7 +1147,7 @@ impl Installer {
 			return;
 		}
 		self.tabs(ui);
-		Frame::new().inner_margin(18).show(ui, |ui| {
+		Frame::new().inner_margin(CONTENT_INSET).show(ui, |ui| {
 			if self.devices.is_some() {
 				if matches!(self.page, Page::List) {
 					self.device_list(ui);
@@ -1380,11 +1475,13 @@ mod tests {
 			}
 			let output = ctx.run(raw, |ctx| app.screen(ctx));
 			let mut highlight = None;
+			let mut buttons = Vec::new();
 			let mut scrollbar = None;
 			let mut lines = Vec::new();
 			for shape in output.shapes {
 				match shape.shape {
 					Shape::Rect(r) if r.fill == Color32::from_gray(42) => highlight = Some(r.rect),
+					Shape::Rect(r) if r.fill == Color32::from_gray(43) => buttons.push(r.rect),
 					Shape::Rect(r) if r.rect.width() == 4. && r.rect.height() > 40. => {
 						scrollbar = Some(r.rect)
 					}
@@ -1393,6 +1490,12 @@ mod tests {
 				}
 			}
 			let rect = highlight.unwrap();
+			buttons.retain(|button| rect.contains(button.center()));
+			assert_eq!(buttons.len(), 3);
+			for button in buttons {
+				assert_eq!(button.top() - rect.top(), 4.);
+				assert_eq!(rect.bottom() - button.bottom(), 4.);
+			}
 			assert!(scrollbar.unwrap().left() - rect.right() >= 6.);
 			assert_eq!(lines.len(), 2);
 			for [start, end] in &lines {
@@ -1443,6 +1546,59 @@ mod tests {
 				opacity = handle.fill.a();
 			} else if i == 5 {
 				assert!(handle.fill.a() > opacity);
+			}
+		}
+	}
+
+	#[test]
+	fn tabs_and_actions_keep_symmetric_margins() {
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		for size in [vec2(420., 330.), vec2(456., 330.), vec2(735., 501.)] {
+			for mode in [Mode::Install, Mode::Devices, Mode::Uninstall] {
+				app.mode = mode;
+				let raw = RawInput {
+					screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+					..Default::default()
+				};
+				let output = ctx.run(raw, |ctx| app.screen(ctx));
+				let mut tabs = Vec::new();
+				let mut labels = Vec::new();
+				let (mut panel, mut divider, mut action) = (None, None, None);
+				for s in output.shapes {
+					match s.shape {
+						Shape::Rect(r) if r.rect.height() == TAB_HEIGHT => tabs.push(r.rect),
+						Shape::Rect(r) if r.fill == CARD => panel = Some(r.rect.shrink(1.)),
+						Shape::Rect(r) if r.fill == LINE && r.rect.height() == 1. => {
+							divider = Some(r.rect)
+						}
+						Shape::Rect(r) if r.rect.height() == ACTION_HEIGHT => action = Some(r.rect),
+						Shape::Text(t) if divider.is_none() => {
+							labels.push(t.visual_bounding_rect())
+						}
+						_ => {}
+					}
+				}
+				let (panel, divider, action) = (panel.unwrap(), divider.unwrap(), action.unwrap());
+				assert_eq!((tabs.len(), labels.len()), (3, 6));
+				let near = |a: f32, b: f32| assert!((a - b).abs() <= 1., "{a} vs {b} at {size:?}");
+				near(tabs[0].left() - panel.left(), TAB_INSET);
+				near(panel.right() - tabs[2].right(), TAB_INSET);
+				for (tab, pair) in tabs.iter().zip(labels.chunks_exact(2)) {
+					near(tab.top() - panel.top(), TAB_INSET);
+					near(divider.top() - tab.bottom(), TAB_INSET);
+					near(pair[0].union(pair[1]).center().x, tab.center().x);
+					for glyph in pair {
+						near(glyph.center().y, tab.center().y);
+					}
+				}
+				for gap in [
+					action.left() - panel.left(),
+					panel.right() - action.right(),
+					panel.bottom() - action.bottom(),
+				] {
+					near(gap, CONTENT_INSET as f32);
+				}
 			}
 		}
 	}
@@ -1812,6 +1968,49 @@ mod tests {
 				assert!(next.is_none_or(|peer| peer.number > 5));
 			}
 			_ => panic!("Expected a move"),
+		}
+	}
+
+	#[test]
+	fn qr_margins_are_balanced() {
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		app.mode = Mode::Devices;
+		app.devices = Some(vec![]);
+		let texture = qr_texture(&ctx, &"sample".repeat(60)).unwrap();
+		let id = texture.id();
+		app.page = Page::Qr("Phone".into(), texture);
+		for height in [330., 560., 800.] {
+			let raw = RawInput {
+				screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(456., height))),
+				..Default::default()
+			};
+			let output = ctx.run(raw, |ctx| app.screen(ctx));
+			let (mut panel, mut name, mut code, mut close) = (None, None, None, None);
+			for s in output.shapes {
+				match s.shape {
+					Shape::Rect(r) if r.fill == CARD => panel = Some(r.rect),
+					Shape::Text(t) if t.galley.text() == "Phone" => {
+						name = Some(t.visual_bounding_rect())
+					}
+					Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == id) => {
+						code = Some(r.rect)
+					}
+					Shape::Rect(r) if r.rect.height() < 40. && r.rect.width() > 100. => {
+						close = Some(r.rect)
+					}
+					_ => {}
+				}
+			}
+			let (panel, name, code, close) =
+				(panel.unwrap(), name.unwrap(), code.unwrap(), close.unwrap());
+			let top = name.top() - panel.top();
+			let gap = code.top() - name.bottom();
+			assert!((top - (panel.bottom() - close.bottom())).abs() <= 2.);
+			assert!((gap - (close.top() - code.bottom())).abs() <= 2.);
+			if height == 330. {
+				assert!((top - gap).abs() <= 2.);
+			}
 		}
 	}
 
