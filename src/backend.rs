@@ -1,13 +1,14 @@
-use crate::{askpass::Pipe, wide};
+use crate::askpass::Pipe;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
 	env, fs,
-	io::{Read, Write},
-	os::windows::process::CommandExt,
+	io::{BufRead, BufReader, Read, Write},
+	os::windows::{io::AsHandle, process::CommandExt},
 	path::{Path, PathBuf},
-	process::{Command, Stdio},
-	ptr,
-	sync::mpsc::{self, Sender},
+	process::{Child, Command, Stdio},
+	sync::mpsc::{self, Receiver, Sender},
 	thread,
+	time::Duration,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -15,118 +16,27 @@ const SCRIPT: &str = include_str!("../install.sh");
 const HIDDEN: u32 = 0x08000000;
 const SUDO: &str = "PVPN_SUDO_PASSWORD:";
 
-#[link(name = "crypt32")]
-extern "system" {
-	fn CryptStringToBinaryA(
-		s: *const u8,
-		n: u32,
-		flags: u32,
-		out: *mut u8,
-		len: *mut u32,
-		skip: *mut u32,
-		used: *mut u32,
-	) -> i32;
-	fn CryptBinaryToStringA(
-		data: *const u8,
-		n: u32,
-		flags: u32,
-		out: *mut u8,
-		len: *mut u32,
-	) -> i32;
-	fn CryptHashCertificate2(
-		alg: *const u16,
-		flags: u32,
-		reserved: usize,
-		data: *const u8,
-		n: u32,
-		out: *mut u8,
-		len: *mut u32,
-	) -> i32;
-}
-
-fn decode(s: &[u8]) -> Result<Vec<u8>> {
-	let mut n = s.len() as u32;
-	let mut buf = vec![0; s.len()];
-	if s.is_empty()
-		|| unsafe {
-			CryptStringToBinaryA(
-				s.as_ptr(),
-				n,
-				1,
-				buf.as_mut_ptr(),
-				&mut n,
-				ptr::null_mut(),
-				ptr::null_mut(),
-			)
-		} == 0
-	{
-		return Err("Invalid response from the server".into());
-	}
-	buf.truncate(n as usize);
-	Ok(buf)
-}
-
-fn encode(data: &[u8]) -> String {
-	let mut buf = vec![0; data.len() * 2 + 8];
-	let mut n = buf.len() as u32;
-	assert_ne!(
-		unsafe {
-			CryptBinaryToStringA(
-				data.as_ptr(),
-				data.len() as u32,
-				0x40000001,
-				buf.as_mut_ptr(),
-				&mut n,
-			)
-		},
-		0
-	);
-	buf.truncate(n as usize);
-	String::from_utf8(buf).unwrap()
-}
-
-fn legacy_name(key: &str) -> Result<String> {
-	let raw = decode(key.as_bytes())?;
-	let mut digest = [0; 32];
-	let mut n = 32;
-	if raw.len() != 32
-		|| unsafe {
-			CryptHashCertificate2(
-				wide("SHA256").as_ptr(),
-				0,
-				0,
-				raw.as_ptr(),
-				32,
-				digest.as_mut_ptr(),
-				&mut n,
-			)
-		} == 0
-	{
-		return Err("Invalid WireGuard public key".into());
-	}
-	Ok(format!(
-		"VPN-{}",
-		digest[..5]
-			.iter()
-			.map(|b| format!("{b:02X}"))
-			.collect::<String>()
-	))
-}
-
 pub fn system() -> PathBuf {
 	PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+	Install,
+	Devices,
+	Uninstall,
+}
+
 pub struct Settings {
-	pub host: String,
-	pub user: String,
-	pub ssh: u16,
-	pub udp: u16,
-	pub remove: bool,
+	host: String,
+	user: String,
+	ssh: u16,
+	udp: u16,
+	mode: Mode,
 }
 
 impl Settings {
-	pub fn parse(fields: [String; 4], remove: bool) -> Result<Self> {
+	pub fn parse(fields: [String; 4], mode: Mode) -> Result<Self> {
 		let [host, user, ssh, udp] = fields.map(|s| s.trim().to_owned());
 		if host.len() > 253
 			|| host.split('.').any(|p| {
@@ -159,8 +69,72 @@ impl Settings {
 			host,
 			user,
 			ssh: port(ssh)?,
-			udp: if remove { 51820 } else { port(udp)? },
-			remove,
+			udp: if mode == Mode::Install {
+				port(udp)?
+			} else {
+				51820
+			},
+			mode,
+		})
+	}
+
+	fn remote(&self) -> String {
+		let action = match self.mode {
+			Mode::Install => "install",
+			Mode::Devices => "list",
+			Mode::Uninstall => "uninstall",
+		};
+		let sudo = if self.user == "root" {
+			String::new()
+		} else {
+			format!("sudo -S -p '{SUDO}' ")
+		};
+		let data = STANDARD.encode(SCRIPT.replace("\r\n", "\n"));
+		format!(
+			"echo 'PVPN_STATUS:Connected, preparing server' >&2; umask 077; \
+			 f=$(mktemp) || exit 1; trap 'rm -f $f' EXIT; \
+			 echo {data} | base64 -d >$f && {sudo}bash $f {} {} {action}",
+			self.host, self.udp
+		)
+	}
+}
+
+pub fn valid_name(name: &str) -> bool {
+	let upper = name.to_ascii_uppercase();
+	name.len() <= 15
+		&& name
+			.as_bytes()
+			.first()
+			.is_some_and(u8::is_ascii_alphanumeric)
+		&& name
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+		&& !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+		&& !(upper.len() == 4
+			&& (upper.starts_with("COM") || upper.starts_with("LPT"))
+			&& upper.as_bytes()[3].is_ascii_digit())
+}
+
+#[derive(Clone)]
+pub struct Device {
+	pub name: String,
+	pub number: u8,
+	key: String,
+}
+
+pub enum Request {
+	Add(String),
+	Remove(Device),
+	Export(Device),
+}
+
+impl Request {
+	fn line(&self) -> Result<String> {
+		Ok(match self {
+			Self::Add(name) if valid_name(name) => format!("add {name}"),
+			Self::Add(_) => return Err("Invalid device name".into()),
+			Self::Remove(d) => format!("remove {} {}", d.name, d.key),
+			Self::Export(d) => format!("export {} {}", d.name, d.key),
 		})
 	}
 }
@@ -176,11 +150,10 @@ pub struct Confirmation {
 pub enum Event {
 	Status(String),
 	Confirm(Confirmation),
-	Done(Result<Option<PathBuf>>),
-}
-
-fn ask(tx: &Sender<Event>, title: &'static str, text: String, action: &'static str) -> bool {
-	dialog(tx, title, text, action, false).is_some()
+	Devices(Vec<Device>),
+	Profile(String),
+	Rejected(String),
+	Done(Result<()>),
 }
 
 fn dialog(
@@ -202,21 +175,12 @@ fn dialog(
 	answer.recv().ok().flatten()
 }
 
-// Read sudo's prompt separately. Passwords never appear in arguments or log output.
-fn errors(
-	stderr: impl Read,
-	mut input: impl Write,
-	tx: &Sender<Event>,
-	profile: Option<&Path>,
-) -> Result<(String, Option<String>)> {
+// Sudo reads from stdin only during login. Device requests start after the first list.
+fn errors(stderr: impl Read, mut input: impl Write, tx: &Sender<Event>) -> Result<String> {
 	let mut line = Vec::new();
 	let mut last = String::new();
-	let mut previous = None;
 	let mut sudo_attempted = false;
-	for c in std::io::BufReader::new(stderr)
-		.bytes()
-		.map_while(|r| r.ok())
-	{
+	for c in BufReader::new(stderr).bytes().map_while(|r| r.ok()) {
 		line.push(c);
 		if line.ends_with(SUDO.as_bytes()) {
 			if sudo_attempted {
@@ -240,20 +204,6 @@ fn errors(
 				&& (text.contains("incorrect password") || text.contains("Sorry, try again"))
 			{
 				return Err("Incorrect sudo password".into());
-			} else if let Some(key) = text.trim().strip_prefix("PVPN_PROFILE:") {
-				let file = profile.ok_or("Unexpected profile request")?;
-				if !key.is_empty() {
-					legacy_name(key)?;
-					previous = Some(key.to_owned());
-				}
-				check_destination(file, previous.as_deref())?;
-				if previous.is_some() {
-					let warning = "Reinstalling replaces the server and client keys\nThe old profile will stop working";
-					if !ask(tx, "Regenerate VPN?", warning.into(), "Regenerate") {
-						return Err(String::new());
-					}
-				}
-				writeln!(input, "proceed").map_err(|e| e.to_string())?;
 			} else if let Some(message) = text.trim().strip_prefix("PVPN_STATUS:") {
 				let _ = tx.send(Event::Status(message.chars().take(100).collect()));
 			} else if !text.trim().is_empty() && !text.starts_with("Warning: Permanently added") {
@@ -268,14 +218,15 @@ fn errors(
 			line.clear();
 		}
 	}
-	Ok((last, previous))
+	Ok(last)
 }
 
 fn ssh_session(
-	child: &mut std::process::Child,
+	child: &mut Child,
 	pipe: &mut Pipe,
 	tx: &Sender<Event>,
-	abort: &mpsc::Receiver<String>,
+	requests: &Receiver<Request>,
+	abort: &Receiver<String>,
 ) -> Result<(bool, bool)> {
 	let mut password_sent = false;
 	let mut previous = None;
@@ -288,12 +239,11 @@ fn ssh_session(
 		}
 		if let Some((question, confirm)) = pipe.request().map_err(|e| e.to_string())? {
 			let answer = if confirm {
+				let warning = "Verify the fingerprint with your provider before continuing";
 				dialog(
 					tx,
 					"Verify SSH host key",
-					format!(
-						"{question}\n\nVerify the fingerprint with your provider before continuing"
-					),
+					format!("{question}\n\n{warning}"),
 					"Trust host",
 					false,
 				)
@@ -310,8 +260,18 @@ fn ssh_session(
 			.ok_or_else(String::new)?;
 			pipe.reply(&answer).map_err(|e| e.to_string())?;
 			let _ = tx.send(Event::Status("Authenticating over SSH".into()));
-		} else {
-			thread::sleep(std::time::Duration::from_millis(30));
+		}
+		let command = match requests.recv_timeout(Duration::from_millis(50)) {
+			Ok(request) => request.line()?,
+			Err(mpsc::RecvTimeoutError::Timeout) => continue,
+			Err(mpsc::RecvTimeoutError::Disconnected) => "quit".into(),
+		};
+		writeln!(child.stdin.as_mut().unwrap(), "{command}").map_err(|_| "SSH disconnected")?;
+		if command == "quit" {
+			return child
+				.wait()
+				.map(|s| (s.success(), password_sent))
+				.map_err(|e| e.to_string());
 		}
 	}
 }
@@ -323,66 +283,110 @@ fn ssh_error(message: String, password_sent: bool) -> String {
 	{
 		"Incorrect SSH username or password".into()
 	} else if message.is_empty() {
-		"SSH setup failed, check your login and sudo access".into()
+		"SSH connection failed, check your login and sudo access".into()
 	} else {
 		message
 	}
 }
 
-fn response(out: &[u8]) -> Result<String> {
-	let start = out
-		.iter()
-		.position(|&b| b == 30)
-		.ok_or("No profile received")?
-		+ 1;
-	let data = &out[start..];
-	let end = data
-		.iter()
-		.position(|&b| b == 31)
-		.ok_or("Incomplete server response")?;
-	String::from_utf8(decode(&data[..end])?).map_err(|_| "Invalid profile encoding".into())
+fn decode(data: &str) -> Result<String> {
+	let bytes = STANDARD
+		.decode(data)
+		.map_err(|_| "Invalid server response")?;
+	String::from_utf8(bytes).map_err(|_| "Invalid response encoding".into())
 }
 
-pub fn install(cfg: Settings, tx: &Sender<Event>) -> Result<Option<PathBuf>> {
-	if cfg.remove {
-		let text = format!(
-			"Remove the VPN and its keys from {}?\nThis restores the original IPv4 forwarding setting",
-			cfg.host
-		);
-		if !ask(tx, "Uninstall VPN?", text, "Uninstall") {
-			return Err(String::new());
+pub fn devices(text: &str) -> Result<Vec<Device>> {
+	let mut result = Vec::new();
+	for line in text.lines() {
+		let mut fields = line.split(' ');
+		let name = fields.next().unwrap_or_default();
+		let number = fields
+			.next()
+			.and_then(|s| s.parse::<u8>().ok())
+			.ok_or("Invalid device address")?;
+		let key = fields.next().unwrap_or_default();
+		if !valid_name(name)
+			|| !(2..=254).contains(&number)
+			|| fields.next().is_some()
+			|| !STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 32)
+			|| result.iter().any(|d: &Device| {
+				d.number == number || d.name.eq_ignore_ascii_case(name) || d.key == key
+			}) {
+			return Err("Invalid device list".into());
+		}
+		result.push(Device {
+			name: name.into(),
+			number,
+			key: key.into(),
+		});
+	}
+	Ok(result)
+}
+
+fn responses(stdout: impl Read, tx: &Sender<Event>) -> Result<bool> {
+	let mut removed = false;
+	for line in BufReader::new(stdout).split(b'\n') {
+		let line = line.map_err(|e| e.to_string())?;
+		let Some(frame) = line.strip_prefix(b"PVPN_") else {
+			continue;
+		};
+		let text = std::str::from_utf8(frame).map_err(|_| "Invalid server response")?;
+		let (tag, data) = text
+			.trim_end_matches('\r')
+			.split_once(':')
+			.ok_or("Incomplete response")?;
+		let event = match tag {
+			"LIST" => Event::Devices(devices(&decode(data)?)?),
+			"PROFILE" => {
+				let profile = decode(data)?;
+				if !profile.starts_with("[Interface]\nPrivateKey = ")
+					|| !profile.contains("\n[Peer]\nPublicKey = ")
+				{
+					return Err("Invalid WireGuard profile".into());
+				}
+				Event::Profile(profile)
+			}
+			"ERROR" => Event::Rejected(data.into()),
+			"REMOVED" if data == "ok" => {
+				removed = true;
+				continue;
+			}
+			_ => return Err("Unexpected server response".into()),
+		};
+		if tx.send(event).is_err() {
+			break;
 		}
 	}
+	Ok(removed)
+}
+
+pub fn connect(cfg: Settings, tx: &Sender<Event>, requests: Receiver<Request>) -> Result<()> {
+	if cfg.mode == Mode::Uninstall {
+		let text = format!("This removes the VPN and all device keys from {} and restores the original IPv4 forwarding setting", cfg.host);
+		dialog(tx, "Uninstall VPN?", text, "Uninstall", false).ok_or_else(String::new)?;
+	}
 	let exe = env::current_exe().map_err(|e| e.to_string())?;
-	let file = exe.with_file_name("VPN.conf");
 	let ssh = system().join(r"System32\OpenSSH\ssh.exe");
 	if !ssh.is_file() {
-		if !ask(
+		dialog(
 			tx,
 			"Install OpenSSH Client?",
 			"Windows needs the OpenSSH Client optional feature to connect to your server".into(),
 			"Install",
-		) {
-			return Err(String::new());
-		}
+			false,
+		)
+		.ok_or_else(String::new)?;
 		let _ = tx.send(Event::Status("Installing OpenSSH Client".into()));
 		crate::install_ssh();
 		if !ssh.is_file() {
 			return Err("Install OpenSSH Client in Windows Optional Features, then retry".into());
 		}
 	}
-	let action = if cfg.remove { "uninstall" } else { "export" };
-	let sudo = if cfg.user == "root" {
-		String::new()
-	} else {
-		format!("sudo -S -p '{SUDO}' ")
-	};
-	let data = encode(SCRIPT.replace("\r\n", "\n").as_bytes());
 	let _ = tx.send(Event::Status(format!(
 		"Connecting to {} over SSH",
 		cfg.host
 	)));
-	let remote=format!("echo 'PVPN_STATUS:Connected, preparing server' >&2; umask 077; f=$(mktemp) || exit 1; trap 'rm -f $f' EXIT; echo {data} | base64 -d >$f && {sudo}bash $f {} {} {action}",cfg.host,cfg.udp);
 	let mut pipe = Pipe::new().map_err(|e| e.to_string())?;
 	let mut child = Command::new(ssh)
 		.creation_flags(HIDDEN)
@@ -398,7 +402,7 @@ pub fn install(cfg: Settings, tx: &Sender<Event>) -> Result<Option<PathBuf>> {
 			&cfg.ssh.to_string(),
 		])
 		.arg(format!("{}@{}", cfg.user, cfg.host))
-		.arg(remote)
+		.arg(cfg.remote())
 		.env("SSH_ASKPASS", &exe)
 		.env("SSH_ASKPASS_REQUIRE", "force")
 		.env("PVPN_PIPE", &pipe.endpoint)
@@ -409,111 +413,62 @@ pub fn install(cfg: Settings, tx: &Sender<Event>) -> Result<Option<PathBuf>> {
 		.spawn()
 		.map_err(|e| e.to_string())?;
 	let stderr = child.stderr.take().unwrap();
-	let input = child.stdin.take().unwrap();
-	let progress = tx.clone();
-	let destination = (!cfg.remove).then(|| file.clone());
+	let stdout = child.stdout.take().unwrap();
+	let input = child
+		.stdin
+		.as_ref()
+		.unwrap()
+		.as_handle()
+		.try_clone_to_owned()
+		.map(fs::File::from)
+		.map_err(|e| e.to_string())?;
 	let (abort, cancelled) = mpsc::channel();
+	let progress = tx.clone();
+	let stop = abort.clone();
 	let err = thread::spawn(move || {
-		let result = errors(stderr, input, &progress, destination.as_deref());
+		let result = errors(stderr, input, &progress);
+		if let Err(reason) = &result {
+			let _ = stop.send(reason.clone());
+		}
+		result
+	});
+	let updates = tx.clone();
+	let out = thread::spawn(move || {
+		let result = responses(stdout, &updates);
 		if let Err(reason) = &result {
 			let _ = abort.send(reason.clone());
 		}
 		result
 	});
-	let mut stdout = child.stdout.take().unwrap();
-	let out = thread::spawn(move || {
-		let mut output = Vec::new();
-		stdout.read_to_end(&mut output).map_err(|e| e.to_string())?;
-		Ok::<_, String>(output)
-	});
-	let session = ssh_session(&mut child, &mut pipe, tx, &cancelled);
-	drop(pipe);
+	let session = ssh_session(&mut child, &mut pipe, tx, &requests, &cancelled);
 	if session.is_err() {
 		let _ = child.kill();
 		let _ = child.wait();
 	}
 	let (success, password_sent) = session?;
-	let (msg, previous) = err.join().map_err(|_| "SSH error stream interrupted")??;
-	let output = out.join().map_err(|_| "SSH output interrupted")??;
+	let msg = err.join().map_err(|_| "SSH error stream interrupted")??;
+	let removed = out.join().map_err(|_| "SSH output interrupted")??;
 	if !success {
 		return Err(ssh_error(msg, password_sent));
 	}
-	let text = response(&output)?;
-	let public = if cfg.remove {
-		text.trim()
-	} else {
-		server_key(&text)?
-	};
-	let id = legacy_name(public)?;
-	if cfg.remove {
-		let legacy = env::var_os("LOCALAPPDATA").map(|dir| {
-			PathBuf::from(dir)
-				.join("PersonalVPN")
-				.join(format!("{id}.conf"))
-		});
-		let matches = |path: &PathBuf| {
-			fs::read_to_string(path).is_ok_and(|s| server_key(&s).ok() == Some(public))
-		};
-		let files: Vec<_> = std::iter::once(file)
-			.chain(legacy)
-			.filter(matches)
-			.collect();
-		if !files.is_empty()
-			&& ask(
-				tx,
-				"VPN removed",
-				"Delete the matching VPN configuration files from this PC?".into(),
-				"Delete files",
-			)
-		{
-			for path in files.into_iter().filter(matches) {
-				fs::remove_file(path)
-					.map_err(|e| format!("VPN removed, cannot delete profile: {e}"))?;
-			}
-		}
-		return Ok(None);
+	if cfg.mode != Mode::Uninstall || !removed {
+		return Err("Reconnect over SSH to check your devices".into());
 	}
-	let _ = tx.send(Event::Status("Saving your private profile".into()));
-	save_profile(&file, &text, previous.as_deref())?;
-	Ok(Some(file))
+	Ok(())
 }
 
-fn server_key(text: &str) -> Result<&str> {
-	text.lines()
-		.find_map(|l| l.strip_prefix("PublicKey = "))
-		.ok_or_else(|| "Missing server key".into())
-}
-
-fn check_destination(file: &Path, previous: Option<&str>) -> Result<()> {
-	match fs::read_to_string(file) {
-		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-		Ok(contents) if previous.is_some_and(|key| server_key(&contents).ok() == Some(key)) => {
-			fs::OpenOptions::new()
-				.write(true)
-				.open(file)
-				.map(|_| ())
-				.map_err(|e| format!("Cannot update VPN.conf: {e}"))
-		}
-		_ => Err("Move the existing VPN.conf and retry".into()),
-	}
-}
-
-fn save_profile(file: &Path, text: &str, previous: Option<&str>) -> Result<()> {
-	let temp = file.with_extension(format!("conf.{}.tmp", std::process::id()));
+pub fn save_profile(file: &Path, profile: &str) -> Result<()> {
 	let mut output =
-		fs::File::create_new(&temp).map_err(|e| format!("Cannot save VPN.conf: {e}"))?;
-	let result = (|| {
-		output
-			.write_all(text.as_bytes())
-			.map_err(|e| e.to_string())?;
+		crate::windows::create_profile(file).map_err(|e| format!("Cannot save profile: {e}"))?;
+	if let Err(e) = output
+		.write_all(profile.as_bytes())
+		.and_then(|_| output.sync_all())
+	{
 		drop(output);
-		check_destination(file, previous)?;
-		fs::rename(&temp, file).map_err(|e| format!("Cannot save VPN.conf: {e}"))
-	})();
-	if result.is_err() {
-		let _ = fs::remove_file(temp);
+		let _ = fs::remove_file(file);
+		return Err(format!("Cannot save profile: {e}"));
 	}
-	result
+	Ok(())
 }
 
 #[cfg(test)]
@@ -530,14 +485,13 @@ mod tests {
 		let file = "/etc/wireguard: Permission denied";
 		assert_eq!(ssh_error(file.into(), true), file);
 	}
-
 	#[test]
 	fn sudo_cancel_and_rejection_do_not_prompt_again() {
 		for answer in [None, Some("invalid".to_owned())] {
 			let (tx, rx) = mpsc::channel();
 			let worker = thread::spawn(move || {
 				let stream = format!("{SUDO}Sorry, try again.\n{SUDO}");
-				errors(stream.as_bytes(), Vec::new(), &tx, None)
+				errors(stream.as_bytes(), Vec::new(), &tx)
 			});
 			let Event::Confirm(prompt) = rx.recv().unwrap() else {
 				panic!()
@@ -556,72 +510,45 @@ mod tests {
 	fn progress_is_separate_from_errors() {
 		let (tx, rx) = mpsc::channel();
 		let stderr = b"PVPN_STATUS:Connected\r\nError: failed\nPVPN_STATUS:Stopping WireGuard\n";
-		assert_eq!(
-			errors(&stderr[..], Vec::new(), &tx, None).unwrap().0,
-			"failed"
-		);
+		assert_eq!(errors(&stderr[..], Vec::new(), &tx).unwrap(), "failed");
 		for expected in ["Connected", "Stopping WireGuard"] {
 			assert!(matches!(rx.try_recv(), Ok(Event::Status(s)) if s == expected));
 		}
 	}
-
 	#[test]
-	fn rotation_requires_confirmation() {
-		let key = encode(&[1; 32]);
-		let dir = env::temp_dir().join(format!("rotate-test-{}", std::process::id()));
-		fs::create_dir(&dir).unwrap();
-		let file = dir.join("VPN.conf");
-		fs::write(&file, format!("PublicKey = {key}\n")).unwrap();
-		for accept in [false, true] {
-			let (tx, rx) = mpsc::channel();
-			let stream = format!("PVPN_PROFILE:{key}\n");
-			let mut input = Vec::new();
-			let result = thread::scope(|scope| {
-				let worker =
-					scope.spawn(|| errors(stream.as_bytes(), &mut input, &tx, Some(&file)));
-				let Event::Confirm(prompt) =
-					rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap()
-				else {
-					panic!()
-				};
-				prompt.reply.send(accept.then(|| "yes".into())).unwrap();
-				worker.join().unwrap()
-			});
-			if accept {
-				assert_eq!(input, b"proceed\n");
-				assert_eq!(result.unwrap().1.as_ref(), Some(&key));
-			} else {
-				assert!(input.is_empty());
-				assert_eq!(result.unwrap_err(), "");
-			}
-		}
+	fn export_never_overwrites() {
+		let file = env::temp_dir().join(format!("profile-test-{}.conf", std::process::id()));
+		save_profile(&file, "first").unwrap();
+		assert!(save_profile(&file, "second").is_err());
+		assert_eq!(fs::read_to_string(&file).unwrap(), "first");
 		fs::remove_file(file).unwrap();
-		fs::remove_dir(dir).unwrap();
-	}
-
-	#[test]
-	fn profile_does_not_replace_another_server() {
-		let dir = env::temp_dir().join(format!("profile-test-{}", std::process::id()));
-		fs::create_dir(&dir).unwrap();
-		let file = dir.join("VPN.conf");
-		save_profile(&file, "PublicKey = first", None).unwrap();
-		assert!(save_profile(&file, "second", None).is_err());
-		assert!(save_profile(&file, "second", Some("other")).is_err());
-		assert_eq!(fs::read_to_string(&file).unwrap(), "PublicKey = first");
-		save_profile(&file, "PublicKey = second", Some("first")).unwrap();
-		assert_eq!(fs::read_to_string(&file).unwrap(), "PublicKey = second");
-		fs::remove_file(file).unwrap();
-		fs::remove_dir(dir).unwrap();
 	}
 	#[test]
-	fn transport() {
-		let data = encode(SCRIPT.as_bytes());
-		assert_eq!(
-			response(format!("log\x1e{data}\x1f\n").as_bytes()).unwrap(),
-			SCRIPT
+	fn protocol() {
+		let key = STANDARD.encode([1; 32]);
+		let row = format!("Phone 3 {key}\n");
+		let profile = "[Interface]\nPrivateKey = example\n[Peer]\nPublicKey = example\n";
+		let frames = format!(
+			"banner\nPVPN_LIST:{}\nPVPN_ERROR:duplicate\nPVPN_PROFILE:{}\nPVPN_LIST:\n",
+			STANDARD.encode(&row),
+			STANDARD.encode(profile)
 		);
-		assert!(response(b"no frame").is_err());
-		assert_eq!(legacy_name(&encode(&[0; 32])).unwrap(), "VPN-66687AADF8");
+		let (tx, rx) = mpsc::channel();
+		assert!(!responses(frames.as_bytes(), &tx).unwrap());
+		let Event::Devices(mut peers) = rx.recv().unwrap() else {
+			panic!()
+		};
+		assert_eq!(
+			Request::Remove(peers.pop().unwrap()).line().unwrap(),
+			format!("remove Phone {key}")
+		);
+		assert!(matches!(rx.recv().unwrap(), Event::Rejected(_)));
+		assert!(matches!(rx.recv().unwrap(), Event::Profile(s) if s == profile));
+		assert!(matches!(rx.recv().unwrap(), Event::Devices(d) if d.is_empty()));
+		assert!(devices(&row.repeat(2)).is_err());
+		assert!(devices(&format!("Phone 1 {key}")).is_err());
+		assert!(devices("Phone 2 bad").is_err());
+		assert!(responses(&b"PVPN_LIST:??\n"[..], &tx).is_err());
 	}
 	#[test]
 	fn parameters() {
@@ -633,9 +560,35 @@ mod tests {
 			("x;id", false),
 		] {
 			assert_eq!(
-				Settings::parse([host, "root", "22", "51820"].map(String::from), false).is_ok(),
+				Settings::parse(
+					[host, "root", "22", "51820"].map(String::from),
+					Mode::Install
+				)
+				.is_ok(),
 				ok
 			);
 		}
+		for name in [
+			"",
+			"hi\nlist",
+			"../x",
+			"-foo",
+			"a;id",
+			"AUX",
+			"com1",
+			"1234567890123456",
+		] {
+			assert!(Request::Add(name.into()).line().is_err());
+		}
+		assert!(valid_name("My_PC-2"));
+		let cfg = Settings::parse(
+			["vpn.test", "ubuntu", "22", ""].map(String::from),
+			Mode::Devices,
+		)
+		.unwrap();
+		assert!(
+			cfg.remote().len() < 30_000,
+			"Leave room for Windows command line arguments"
+		);
 	}
 }

@@ -8,7 +8,8 @@ use windows_sys::Win32::{
 		Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
 		WindowsAndMessaging::{
 			DefWindowProcW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_DPICHANGED,
-			WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SIZING, WM_WINDOWPOSCHANGED,
+			WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_SIZING,
+			WM_WINDOWPOSCHANGED,
 		},
 	},
 };
@@ -77,6 +78,97 @@ pub fn style_frame(window: &impl HasWindowHandle) {
 
 pub fn wide(s: &str) -> Vec<u16> {
 	s.encode_utf16().chain([0]).collect()
+}
+
+// Set the ACL at creation, before writing any private key material. On NTFS
+// this prevents a shared folder's inherited permissions from exposing a profile.
+pub fn create_profile(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+	use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+	use std::ptr::null_mut;
+	use windows_sys::Win32::{
+		Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+		Security::{
+			Authorization::{
+				ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+			},
+			SECURITY_ATTRIBUTES,
+		},
+		Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL},
+	};
+	let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+	let mut security = SECURITY_ATTRIBUTES {
+		nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+		lpSecurityDescriptor: null_mut(),
+		bInheritHandle: 0,
+	};
+	unsafe {
+		if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+			wide("D:P(A;;FA;;;OW)(A;;FA;;;SY)").as_ptr(),
+			SDDL_REVISION_1,
+			&mut security.lpSecurityDescriptor,
+			null_mut(),
+		) == 0
+		{
+			return Err(std::io::Error::last_os_error());
+		}
+		let handle = CreateFileW(
+			path.as_ptr(),
+			GENERIC_WRITE,
+			0,
+			&security,
+			CREATE_NEW,
+			FILE_ATTRIBUTE_NORMAL,
+			null_mut(),
+		);
+		let result = if handle == INVALID_HANDLE_VALUE {
+			Err(std::io::Error::last_os_error())
+		} else {
+			Ok(std::fs::File::from_raw_handle(handle))
+		};
+		LocalFree(security.lpSecurityDescriptor);
+		result
+	}
+}
+
+pub fn save_dialog(name: &str) -> Result<Option<std::path::PathBuf>, String> {
+	use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+	use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow};
+
+	let mut file = wide(&format!("{name}.conf"));
+	file.resize(32768, 0);
+	let filter = wide("WireGuard profile (*.conf)\0*.conf\0");
+	let title = wide("Save private profile - choose a new filename");
+	let extension = wide("conf");
+	let mut dialog = OPENFILENAMEW {
+		lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+		hwndOwner: unsafe { GetActiveWindow() },
+		lpstrFilter: filter.as_ptr(),
+		lpstrTitle: title.as_ptr(),
+		lpstrDefExt: extension.as_ptr(),
+		lpstrFile: file.as_mut_ptr(),
+		nMaxFile: file.len() as u32,
+		Flags: OFN_EXPLORER
+			| OFN_HIDEREADONLY
+			| OFN_PATHMUSTEXIST
+			| OFN_NOCHANGEDIR
+			| OFN_DONTADDTORECENT,
+		..unsafe { std::mem::zeroed() }
+	};
+	if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
+		return match unsafe { CommDlgExtendedError() } {
+			0 => Ok(None),
+			code => Err(format!("Cannot open Save As dialog ({code})")),
+		};
+	}
+	let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+	let path = PathBuf::from(OsString::from_wide(&file[..len]));
+	if !path
+		.extension()
+		.is_some_and(|ext| ext.eq_ignore_ascii_case("conf"))
+	{
+		return Err("Use a .conf file extension".into());
+	}
+	Ok(Some(path))
 }
 #[repr(C)]
 #[derive(Default)]

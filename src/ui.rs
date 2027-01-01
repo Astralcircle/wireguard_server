@@ -1,10 +1,10 @@
-use crate::backend::{self, Confirmation, Event, Settings};
+use crate::backend::{self, Confirmation, Device, Event, Mode, Request, Settings};
 use eframe::egui::{self, Frame, *};
+use qrcode::{Color, QrCode};
 use std::{
 	fs,
 	path::PathBuf,
-	process::Command,
-	sync::mpsc::{self, Receiver},
+	sync::mpsc::{self, Receiver, Sender},
 	thread,
 	time::Duration,
 };
@@ -16,6 +16,17 @@ const LINE: Color32 = Color32::from_gray(51);
 const INK: Color32 = Color32::from_gray(240);
 const SUB: Color32 = Color32::from_gray(171);
 const ERROR: Color32 = Color32::from_rgb(255, 155, 148);
+const DEVICE_MESSAGE: f32 = 46.;
+const ROW_PADDING: f32 = 5.;
+const ROW_HEIGHT: f32 = 42.;
+const PROFILE_COLORS: [Color32; 6] = [
+	Color32::from_rgb(127, 174, 224),
+	Color32::from_rgb(111, 192, 166),
+	Color32::from_rgb(193, 157, 224),
+	Color32::from_rgb(224, 179, 120),
+	Color32::from_rgb(119, 191, 209),
+	Color32::from_rgb(218, 147, 171),
+];
 
 fn configure(ctx: &Context) {
 	let mut fonts = FontDefinitions::default();
@@ -54,6 +65,14 @@ fn configure(ctx: &Context) {
 		s.spacing.item_spacing = vec2(0., 0.);
 		s.spacing.button_padding = vec2(10., 5.);
 		s.spacing.interact_size = vec2(26., 20.);
+		let scroll = &mut s.spacing.scroll;
+		scroll.bar_width = 4.;
+		scroll.floating_width = scroll.bar_width;
+		scroll.active_background_opacity = 0.;
+		scroll.interact_background_opacity = 0.;
+		scroll.dormant_handle_opacity = 0.3;
+		scroll.active_handle_opacity = 0.45;
+		scroll.interact_handle_opacity = 0.65;
 		s.visuals.extreme_bg_color = INPUT;
 		s.visuals.selection.bg_fill = Color32::from_rgb(60, 79, 119);
 		s.visuals.selection.stroke = Stroke::new(1_f32, Color32::from_gray(150));
@@ -92,6 +111,43 @@ fn row<R>(ui: &mut Ui, height: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
 	)
 	.inner
 }
+
+fn profile_row(ui: &mut Ui, device: &Device, first: bool) {
+	let rect = ui.max_rect();
+	let highlight = rect.expand2(vec2(ROW_PADDING, 0.)).shrink2(vec2(0., 4.));
+	if !first
+		&& ui
+			.clip_rect()
+			.shrink(ROW_PADDING)
+			.contains(rect.center_top())
+	{
+		ui.painter().hline(
+			highlight.x_range(),
+			rect.top(),
+			Stroke::new(1_f32, Color32::from_gray(57)),
+		);
+	}
+	if ui.is_enabled() && ui.rect_contains_pointer(highlight) {
+		ui.painter()
+			.rect_filled(highlight, 5, Color32::from_gray(42));
+	}
+	let accent = PROFILE_COLORS[(device.number as usize - 2) % PROFILE_COLORS.len()];
+	let (bar, _) = ui.allocate_exact_size(vec2(3., 18.), Sense::hover());
+	ui.painter().rect_filled(bar, 2, accent);
+	ui.add_space(9.);
+	let width = (ui.available_width() - 258.).clamp(60., 164.);
+	ui.allocate_ui(vec2(width, 20.), |ui| {
+		ui.set_width(width);
+		ui.add(Label::new(medium(&device.name, 14.)).truncate());
+	});
+	ui.add_space(16.);
+	ui.label(
+		RichText::new(format!("10.77.31.{}", device.number))
+			.size(13.)
+			.color(SUB),
+	);
+}
+
 fn field(
 	ui: &mut Ui,
 	id: usize,
@@ -119,6 +175,8 @@ fn field(
 					253
 				} else if id == 1 {
 					64
+				} else if id == 4 {
+					15
 				} else {
 					5
 				}),
@@ -168,21 +226,55 @@ fn spinner(ui: &mut Ui) {
 		.add(Shape::line(points, Stroke::new(2_f32, SUB)));
 	// egui subtracts the predicted frame time from the requested delay.
 	let lead = ui.input(|i| i.predicted_dt);
-	ui.ctx().request_repaint_after(Duration::from_secs_f32(lead + 1. / 60.));
+	ui.ctx()
+		.request_repaint_after(Duration::from_secs_f32(lead + 1. / 60.));
 }
-fn close(ctx: &Context) {
-	ctx.send_viewport_cmd(ViewportCommand::Close);
+enum Export {
+	Save(PathBuf),
+	Qr(String),
+}
+
+enum Page {
+	List,
+	Add(String),
+	Revoke(Device),
+	Qr(String, TextureHandle),
+}
+
+fn qr_texture(ctx: &Context, profile: &str) -> Result<TextureHandle, String> {
+	let code = QrCode::new(profile.as_bytes()).map_err(|_| "Profile too large for QR")?;
+	let side = code.width() + 8;
+	let mut image = ColorImage::new([side, side], Color32::WHITE);
+	// Keep square modules and a four-module quiet zone at every display scale.
+	for y in 0..code.width() {
+		let shade = (y * 22 / (code.width() - 1)) as u8;
+		let ink = Color32::from_rgb(12 + shade / 2, 18 + shade, 29 + shade * 2);
+		for x in 0..code.width() {
+			if code[(x, y)] == Color::Dark {
+				image[(x + 4, y + 4)] = ink;
+			}
+		}
+	}
+	Ok(ctx.load_texture("private QR", image, TextureOptions::NEAREST))
+}
+
+struct Session {
+	events: Receiver<Event>,
+	requests: Sender<Request>,
 }
 
 pub struct Installer {
 	confirmation: Option<Confirmation>,
 	fields: [String; 4],
 	focus: bool,
-	remove: bool,
-	work: Option<Receiver<Event>>,
+	mode: Mode,
+	session: Option<Session>,
+	busy: bool,
+	devices: Option<Vec<Device>>,
+	page: Page,
+	export: Option<Export>,
 	status: String,
 	error: bool,
-	profile: Option<PathBuf>,
 }
 
 impl Installer {
@@ -192,41 +284,65 @@ impl Installer {
 			confirmation: None,
 			fields: ["", "root", "22", "51820"].map(str::to_owned),
 			focus: true,
-			remove: false,
-			work: None,
+			mode: Mode::Install,
+			session: None,
+			busy: false,
+			devices: None,
+			page: Page::List,
+			export: None,
 			status: String::new(),
 			error: false,
-			profile: None,
 		}
+	}
+	fn reset(&mut self) {
+		self.session = None;
+		self.devices = None;
+		self.export = None;
+		self.busy = false;
+		self.page = Page::List;
+		self.status.clear();
+		self.error = false;
+		self.focus = true;
+	}
+	fn fail(&mut self, message: String) {
+		self.busy = false;
+		self.export = None;
+		self.error = !message.is_empty();
+		self.status = message;
 	}
 	fn tabs(&mut self, ui: &mut Ui) {
 		row(ui, 46., |ui| {
-			ui.add_space(10.);
-			ui.add_enabled_ui(self.work.is_none(), |ui| {
-				for (remove, label) in [(false, "\u{e896}  Install"), (true, "\u{e74d}  Uninstall")]
-				{
-					let active = self.remove == remove;
+			ui.set_min_height(46.);
+			let tabs = [
+				(Mode::Install, "\u{e896}  Install"),
+				(Mode::Devices, "\u{e772}  Devices"),
+				(Mode::Uninstall, "\u{e74d}  Uninstall"),
+			];
+			let inset = 8.;
+			let gap = 4.;
+			let count = tabs.len() as f32;
+			let width = (ui.available_width() - 2. * inset - gap * (count - 1.)) / count;
+			ui.add_space(inset);
+			ui.add_enabled_ui(!self.busy, |ui| {
+				ui.spacing_mut().item_spacing.x = gap;
+				for (mode, label) in tabs {
+					let active = self.mode == mode;
 					ui.visuals_mut().widgets.inactive.weak_bg_fill =
 						if active { Color32::from_gray(49) } else { CARD };
 					let btn = Button::new(medium(label, 13.).color(if active { INK } else { SUB }))
-						.min_size(vec2(0., 29.))
 						.stroke(Stroke::NONE);
-					if ui.add(btn).clicked() && (!active || self.profile.is_some()) {
-						self.remove = remove;
-						self.profile = None;
-						self.status.clear();
-						self.error = false;
-						self.focus = true;
+					if ui.add_sized(vec2(width, 31.), btn).clicked() && !active {
+						self.mode = mode;
+						self.reset();
 						ui.ctx().request_discard("tab changed");
 					}
-					ui.add_space(4.);
 				}
 			});
 		});
 		ui.separator();
 	}
 	fn start(&mut self, ctx: &Context) {
-		let cfg = match Settings::parse(self.fields.clone(), self.remove) {
+		let cfg = match Settings::parse(self.fields.clone(), self.mode) {
 			Ok(cfg) => cfg,
 			Err(message) => {
 				self.status = message;
@@ -237,41 +353,91 @@ impl Installer {
 		self.error = false;
 		self.status = "Preparing setup".into();
 		let (tx, rx) = mpsc::channel();
-		self.work = Some(rx);
+		let (requests, commands) = mpsc::channel();
+		self.session = Some(Session {
+			events: rx,
+			requests,
+		});
+		self.busy = true;
 		let ctx = ctx.clone();
 		thread::spawn(move || {
-			let result = backend::install(cfg, &tx);
+			let result = backend::connect(cfg, &tx, commands);
 			let _ = tx.send(Event::Done(result));
 			ctx.request_repaint();
 		});
 	}
-	fn events(&mut self) {
-		while let Some(rx) = &self.work {
-			match rx.try_recv() {
-				Ok(Event::Status(msg)) => self.status = msg,
+	fn request(&mut self, request: Request, status: &str) {
+		if let Some(session) = &self.session {
+			if session.requests.send(request).is_ok() {
+				self.busy = true;
+				self.error = false;
+				self.status = status.into();
+				return;
+			}
+		}
+		self.reset();
+		self.fail("SSH disconnected".into());
+	}
+	fn events(&mut self, ctx: &Context) {
+		while let Some(session) = &self.session {
+			match session.events.try_recv() {
+				Ok(Event::Status(msg)) => {
+					if self.devices.is_none() {
+						self.status = msg;
+					}
+				}
 				Ok(Event::Confirm(dialog)) => {
 					self.focus = dialog.secret.is_some();
 					self.confirmation = Some(dialog);
 					break;
 				}
-				Ok(Event::Done(result)) => {
-					self.work = None;
-					self.error = result.as_ref().is_err_and(|msg| !msg.is_empty());
-					self.status = match result {
-						Ok(Some(file)) => {
-							self.profile = Some(file);
-							format!("Allow UDP {} in your provider firewall", self.fields[3])
+				Ok(Event::Devices(devices)) => {
+					self.status = if self.mode == Mode::Install {
+						format!("Allow UDP {} in your provider firewall", self.fields[3])
+					} else {
+						match &self.page {
+							Page::Add(name) => format!("The profile for {name} is ready"),
+							Page::Revoke(device) => format!("Access revoked for {}", device.name),
+							_ => String::new(),
 						}
-						Ok(None) => {
-							"VPN removed, close the UDP port in your provider firewall".into()
-						}
-						Err(msg) => msg,
 					};
+					self.mode = Mode::Devices;
+					self.busy = false;
+					self.devices = Some(devices);
+					self.page = Page::List;
+					self.error = false;
+				}
+				Ok(Event::Rejected(msg)) => {
+					self.page = Page::List;
+					self.fail(msg);
+				}
+				Ok(Event::Profile(text)) => {
+					self.busy = false;
+					self.status.clear();
+					match self.export.take() {
+						Some(Export::Save(path)) => match backend::save_profile(&path, &text) {
+							Ok(()) => self.status = "Profile saved".into(),
+							Err(msg) => self.fail(msg),
+						},
+						Some(Export::Qr(name)) => match qr_texture(ctx, &text) {
+							Ok(texture) => self.page = Page::Qr(name, texture),
+							Err(msg) => self.fail(msg),
+						},
+						None => self.fail("Unexpected profile received".into()),
+					}
+				}
+				Ok(Event::Done(result)) => {
+					self.reset();
+					match result {
+						Ok(()) => {
+							self.status = "You can now close the UDP port in your firewall".into()
+						}
+						Err(msg) => self.fail(msg),
+					}
 				}
 				Err(mpsc::TryRecvError::Disconnected) => {
-					self.work = None;
-					self.error = true;
-					self.status = "Setup stopped unexpectedly".into();
+					self.reset();
+					self.fail("Connection stopped unexpectedly".into());
 				}
 				Err(mpsc::TryRecvError::Empty) => break,
 			}
@@ -318,7 +484,7 @@ impl Installer {
 					answer = Some(false);
 				}
 				ui.add_space(10.);
-				let danger = matches!(dialog.action, "Uninstall" | "Delete files" | "Regenerate");
+				let danger = dialog.action == "Uninstall";
 				if primary(ui, dialog.action, danger).clicked() || enter {
 					answer = Some(true);
 				}
@@ -342,7 +508,7 @@ impl Installer {
 			if index > 0 {
 				ui.add_space(12.);
 			}
-			let single = self.remove && index == 1;
+			let single = self.mode != Mode::Install && index == 1;
 			row(ui, 60., |ui| {
 				let mut responses = vec![field(
 					ui,
@@ -377,45 +543,222 @@ impl Installer {
 		self.focus = false;
 		submit
 	}
-	fn file_card(&self, ui: &mut Ui, path: &PathBuf) {
-		ui.label(medium("Your profile is ready", 18.).color(INK));
-		ui.add_space(5.);
-		ui.label(
-			RichText::new("Keep this file private because it contains your VPN key")
-				.size(13.)
-				.color(SUB),
-		);
-		ui.add_space(15.);
-		Frame::new()
-			.fill(INPUT)
-			.stroke(Stroke::new(1_f32, LINE))
-			.corner_radius(7)
-			.inner_margin(10)
-			.show(ui, |ui| {
-				row(ui, 29., |ui| {
-					ui.label(medium(&path.file_name().unwrap().to_string_lossy(), 14.));
-					ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-						if ui.button("Show file").clicked() {
-							let _ = Command::new(backend::system().join("explorer.exe"))
-								.arg("/select,")
-								.arg(path)
-								.spawn();
-						}
-					});
+	fn device_list(&mut self, ui: &mut Ui) {
+		let mut export = None;
+		let mut revoke = None;
+		ui.add_enabled_ui(!self.busy, |ui| {
+			Frame::new()
+				.fill(INPUT)
+				.stroke(ui.visuals().widgets.inactive.bg_stroke)
+				.corner_radius(6)
+				.inner_margin(Margin {
+					left: 10,
+					right: 4,
+					top: 4,
+					bottom: 4,
+				})
+				.show(ui, |ui| {
+					ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_gray(43);
+					let peers = self.devices.as_ref().unwrap();
+					let list_height = (ui.available_height() - 38. - DEVICE_MESSAGE).max(84.);
+					ScrollArea::vertical()
+						.auto_shrink([false, false])
+						.max_height(list_height)
+						.show(ui, |ui| {
+							let scrollbar = if peers.len() as f32 * ROW_HEIGHT > list_height {
+								ui.spacing().scroll.bar_width + 6.
+							} else {
+								0.
+							};
+							// Match the left inset and keep the hover fill clear of the scrollbar.
+							ui.set_width(ui.available_width() - 6. - scrollbar);
+							if peers.is_empty() {
+								row(ui, 80., |ui| {
+									ui.label(
+										RichText::new("Add your first device to create a profile")
+											.color(SUB),
+									);
+								});
+							}
+							for (index, device) in peers.iter().enumerate() {
+								ui.push_id(&device.name, |ui| {
+									row(ui, ROW_HEIGHT, |ui| {
+										profile_row(ui, device, index == 0);
+										ui.with_layout(
+											Layout::right_to_left(Align::Center),
+											|ui| {
+												if ui
+													.button(RichText::new("\u{e74d}").color(ERROR))
+													.on_hover_text("Revoke access")
+													.clicked()
+												{
+													revoke = Some(device.clone());
+												}
+												ui.add_space(6.);
+												if ui
+													.button("QR")
+													.on_hover_text("Show private QR code")
+													.clicked()
+												{
+													export = Some((device.clone(), true));
+												}
+												ui.add_space(6.);
+												if ui
+													.button("\u{e896}  Save")
+													.on_hover_text("Save private .conf file")
+													.clicked()
+												{
+													export = Some((device.clone(), false));
+												}
+											},
+										);
+									});
+								});
+							}
+						});
 				});
-				ui.add(
-					Label::new(
-						RichText::new(path.parent().unwrap().to_string_lossy())
-							.color(SUB)
-							.size(12.),
-					)
-					.truncate(),
-				);
+		});
+		self.message(ui);
+		let add = ui
+			.add_enabled_ui(!self.busy, |ui| {
+				primary(ui, "+  Add device", false).clicked()
+			})
+			.inner;
+		if add {
+			self.page = Page::Add(String::new());
+			self.focus = true;
+			self.status.clear();
+			self.error = false;
+		} else if let Some(device) = revoke {
+			self.page = Page::Revoke(device);
+			self.status.clear();
+			self.error = false;
+		} else if let Some((device, qr)) = export {
+			let destination = if qr {
+				Export::Qr(device.name.clone())
+			} else {
+				match crate::windows::save_dialog(&device.name) {
+					Ok(Some(path)) => Export::Save(path),
+					Ok(None) => return,
+					Err(msg) => {
+						self.fail(msg);
+						return;
+					}
+				}
+			};
+			self.export = Some(destination);
+			self.request(Request::Export(device), "Retrieving private profile");
+		} else {
+			return;
+		}
+		ui.ctx().request_discard("device action");
+	}
+	fn edit_device(&mut self, ui: &mut Ui) {
+		let mut submit = false;
+		let danger = matches!(self.page, Page::Revoke(_));
+		ui.add_enabled_ui(!self.busy, |ui| {
+			ui.set_min_height(132.);
+			match &mut self.page {
+				Page::Add(name) => {
+					let edit = field(ui, 4, "Device name", "Phone", name, ui.available_width(), self.focus);
+					self.focus = false;
+					if edit.changed() {
+						self.status.clear();
+						self.error = false;
+					}
+					submit = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+					ui.add_space(12.);
+					ui.label(RichText::new("Use 1-15 letters, digits, hyphens or underscores, starting with a letter or digit").size(13.).color(SUB));
+				}
+				Page::Revoke(device) => {
+					ui.label(medium(&format!("Revoke access for {}?", device.name), 18.));
+					ui.add_space(12.);
+					ui.label(RichText::new("Revoking access disconnects this device, deletes its profile from the VPS and invalidates all copies").size(14.).color(SUB));
+				}
+				_ => unreachable!(),
+			}
+		});
+		self.message(ui);
+		let mut cancel = false;
+		ui.add_enabled_ui(!self.busy, |ui| {
+			row(ui, 38., |ui| {
+				let width = (ui.available_width() - 10.) / 2.;
+				cancel = ui
+					.add_sized(vec2(width, 38.), Button::new(medium("Cancel", 14.)))
+					.clicked();
+				ui.add_space(10.);
+				submit |=
+					primary(ui, if danger { "Revoke" } else { "Add device" }, danger).clicked();
 			});
+		});
+		if cancel {
+			self.page = Page::List;
+			self.status.clear();
+			self.error = false;
+		} else if submit && !self.busy {
+			match &self.page {
+				Page::Add(name) if !backend::valid_name(name) => {
+					self.fail("Enter a valid, non-reserved device name".into())
+				}
+				Page::Add(name) => self.request(Request::Add(name.clone()), "Creating device"),
+				Page::Revoke(device) => {
+					self.request(Request::Remove(device.clone()), "Revoking access")
+				}
+				_ => unreachable!(),
+			}
+		} else {
+			return;
+		}
+		ui.ctx().request_discard("device edit");
+	}
+	fn show_qr(&mut self, ui: &mut Ui) {
+		let Page::Qr(name, texture) = &self.page else {
+			return;
+		};
+		let bounds = ui.available_rect_before_wrap();
+		let ppp = ui.ctx().pixels_per_point();
+		let modules = texture.size_vec2().x;
+		// Keep the full quiet zone and at least two pixels per module when space allows.
+		let available = (bounds.width() - 24.).min(bounds.height() - 65.);
+		let pixels = (available * ppp).floor();
+		let side = if pixels < 3. * modules {
+			// Dense profiles scan more reliably with evenly sized modules.
+			(2. * modules).min(pixels)
+		} else {
+			(pixels * 0.9).round()
+		} / ppp;
+		let spare = (bounds.height() - side - 65.).max(0.);
+		let gap = 6. + (spare / 5.).min(6.);
+		let button_height = 27. + (spare / 3.).min(9.);
+		let center = bounds.center() - vec2(0., (button_height + gap - 20.) / 2.);
+		let origin = ((center.to_vec2() - Vec2::splat(side / 2.)) * ppp).round() / ppp;
+		let qr = Rect::from_min_size(origin.to_pos2(), Vec2::splat(side));
+		ui.painter().text(
+			qr.center_top() - vec2(0., gap + 9.),
+			Align2::CENTER_CENTER,
+			name,
+			FontId::new(15., FontFamily::Name("medium".into())),
+			INK,
+		);
+		ui.put(qr, Image::new((texture.id(), qr.size())).corner_radius(10));
+		let button =
+			Rect::from_min_size(qr.left_bottom() + vec2(0., gap), vec2(side, button_height));
+		if ui.put(button, Button::new(medium("Close", 14.))).clicked() {
+			self.page = Page::List;
+			ui.ctx().request_discard("hide QR");
+		}
 	}
 	fn message(&self, ui: &mut Ui) {
-		row(ui, 50., |ui| {
-			if self.work.is_some() {
+		let list = self.devices.is_some() && matches!(self.page, Page::List);
+		if self.devices.is_some() && !list && self.status.is_empty() {
+			ui.add_space(50.);
+			return;
+		}
+		row(ui, if list { DEVICE_MESSAGE } else { 50. }, |ui| {
+			if list {
+				ui.set_min_height(DEVICE_MESSAGE);
+			}
+			if self.busy {
 				spinner(ui);
 			} else {
 				ui.label(
@@ -427,8 +770,12 @@ impl Installer {
 			ui.add_space(8.);
 			let msg = if !self.status.is_empty() {
 				self.status.trim_end_matches(['.', '…'])
-			} else if self.remove {
+			} else if list {
+				"Use a separate profile for each device"
+			} else if self.mode == Mode::Uninstall {
 				"Disconnect before removing the server keys"
+			} else if self.mode == Mode::Devices {
+				"Connect over SSH to manage devices on your VPS"
 			} else {
 				"Use root or a sudo account on Debian or Ubuntu"
 			};
@@ -443,48 +790,54 @@ impl Installer {
 		});
 	}
 	fn setup(&mut self, ui: &mut Ui) {
+		if matches!(self.page, Page::Qr(_, _)) {
+			self.show_qr(ui);
+			return;
+		}
 		self.tabs(ui);
 		Frame::new().inner_margin(18).show(ui, |ui| {
-			let busy = self.work.is_some();
+			if self.devices.is_some() {
+				if matches!(self.page, Page::List) {
+					self.device_list(ui);
+				} else {
+					self.edit_device(ui);
+				}
+				return;
+			}
+			let busy = self.busy;
 			let mut enter = false;
 			ui.allocate_ui_with_layout(
 				vec2(ui.available_width(), 132.),
 				Layout::top_down(Align::Min),
 				|ui| {
-					if let Some(file) = &self.profile {
-						self.file_card(ui, file);
-					} else {
-						enter = ui.add_enabled_ui(!busy, |ui| self.inputs(ui)).inner;
-					}
+					enter = ui.add_enabled_ui(!busy, |ui| self.inputs(ui)).inner;
 				},
 			);
 			self.message(ui);
 			let label = if busy {
 				"Working"
-			} else if self.profile.is_some() {
-				"Done"
-			} else if self.remove {
+			} else if self.mode == Mode::Uninstall {
 				"Uninstall VPN"
+			} else if self.mode == Mode::Devices {
+				"Connect"
 			} else {
 				"Install VPN"
 			};
 			let click = ui
-				.add_enabled_ui(!busy, |ui| primary(ui, label, self.remove).clicked())
+				.add_enabled_ui(!busy, |ui| {
+					primary(ui, label, self.mode == Mode::Uninstall).clicked()
+				})
 				.inner;
 			if (click || enter) && !busy {
-				if self.profile.is_some() {
-					close(ui.ctx());
-				} else {
-					self.start(ui.ctx());
-					ui.ctx().request_discard("show validation or progress");
-				}
+				self.start(ui.ctx());
+				ui.ctx().request_discard("show validation or progress");
 			}
 		});
 	}
 }
 impl Installer {
 	fn screen(&mut self, ctx: &Context) {
-		self.events();
+		self.events(ctx);
 		let (fullscreen, toggle, escape) = ctx.input(|input| {
 			let pressed = |key| {
 				input.events.iter().any(|event| {
@@ -509,6 +862,12 @@ impl Installer {
 			ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
 		} else if escape && self.confirmation.is_some() {
 			let _ = self.confirmation.take().unwrap().reply.send(None);
+		} else if escape && !self.busy && !matches!(self.page, Page::List) {
+			self.page = Page::List;
+			self.status.clear();
+			self.error = false;
+		} else if escape && !self.busy && self.devices.is_some() {
+			self.reset();
 		}
 		egui::CentralPanel::default()
 			.frame(Frame::new().fill(BASE).inner_margin(10))
@@ -523,6 +882,9 @@ impl Installer {
 							205.
 						},
 					)
+				} else if self.devices.is_some() && matches!(self.page, Page::Qr(_, _) | Page::List)
+				{
+					vec2(560., 600.)
 				} else {
 					vec2(560., 310.)
 				};
@@ -722,7 +1084,7 @@ mod tests {
 			let (reply, result) = mpsc::channel();
 			app.confirmation = Some(Confirmation {
 				title: "Uninstall VPN?",
-				text: "Remove the VPN and its keys from vpn.example.org?\nThis restores the original IPv4 forwarding setting".into(),
+				text: "Remove the VPN and all device keys from vpn.example.org?".into(),
 				action: "Uninstall",
 				secret: None,
 				reply,
@@ -736,13 +1098,231 @@ mod tests {
 	}
 
 	#[test]
+	fn profile_highlight_aligns_with_dividers_and_clears_scrollbar() {
+		use base64::{engine::general_purpose::STANDARD, Engine};
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		app.mode = Mode::Devices;
+		let peers: String = (2..10)
+			.map(|n| format!("PC{n} {n} {}\n", STANDARD.encode([n; 32])))
+			.collect();
+		app.devices = Some(backend::devices(&peers).unwrap());
+		for (i, width) in [420., 456., 600.].into_iter().enumerate() {
+			let raw = RawInput {
+				screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 330.))),
+				time: Some(i as f64 + 0.4),
+				events: vec![Input::PointerMoved(pos2(150., 149.))],
+				..Default::default()
+			};
+			for offset in [0., 0.2] {
+				let mut setup = raw.clone();
+				setup.time = Some(i as f64 + offset);
+				let _ = ctx.run(setup, |ctx| app.screen(ctx));
+			}
+			let output = ctx.run(raw, |ctx| app.screen(ctx));
+			let mut highlight = None;
+			let mut scrollbar = None;
+			let mut lines = Vec::new();
+			for shape in output.shapes {
+				match shape.shape {
+					Shape::Rect(r) if r.fill == Color32::from_gray(42) => highlight = Some(r.rect),
+					Shape::Rect(r) if r.rect.width() == 4. && r.rect.height() > 40. => {
+						scrollbar = Some(r.rect)
+					}
+					Shape::LineSegment { points, .. } if points[0].y > 80. => lines.push(points),
+					_ => {}
+				}
+			}
+			let rect = highlight.unwrap();
+			assert!(scrollbar.unwrap().left() - rect.right() >= 6.);
+			assert_eq!(lines.len(), 2);
+			for [start, end] in &lines {
+				assert_eq!((start.x, end.x), (rect.left(), rect.right()));
+			}
+			assert_eq!(rect.top() - lines[0][0].y, lines[1][0].y - rect.bottom());
+		}
+	}
+
+	#[test]
+	fn scrollbar_stays_slim_on_hover() {
+		use base64::{engine::general_purpose::STANDARD, Engine};
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		app.mode = Mode::Devices;
+		let peers: String = (2..10)
+			.map(|n| format!("PC{n} {n} {}\n", STANDARD.encode([n; 32])))
+			.collect();
+		app.devices = Some(backend::devices(&peers).unwrap());
+		let mut pointer = Pos2::ZERO;
+		let mut opacity = 0;
+		for i in 0..6 {
+			let raw = RawInput {
+				screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(456., 330.))),
+				time: Some(i as f64 * 0.2),
+				events: vec![Input::PointerMoved(pointer)],
+				..Default::default()
+			};
+			let output = ctx.run(raw, |ctx| app.screen(ctx));
+			if i < 2 {
+				continue;
+			}
+			let handle = output
+				.shapes
+				.iter()
+				.find_map(|s| match &s.shape {
+					Shape::Rect(r)
+						if r.rect.width() < 15. && r.rect.height() > 40. && r.fill.a() > 0 =>
+					{
+						Some(r)
+					}
+					_ => None,
+				})
+				.unwrap();
+			assert_eq!(handle.rect.width(), 4.);
+			if i == 2 {
+				pointer = handle.rect.center();
+				opacity = handle.fill.a();
+			} else if i == 5 {
+				assert!(handle.fill.a() > opacity);
+			}
+		}
+	}
+
+	#[test]
+	fn device_status_is_centered_between_list_and_button() {
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		app.mode = Mode::Devices;
+		app.devices = Some(Vec::new());
+		app.status = "Access revoked for PC".into();
+		for height in [330., 520.] {
+			let raw = RawInput {
+				screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(456., height))),
+				..Default::default()
+			};
+			let output = ctx.run(raw, |ctx| app.screen(ctx));
+			let (mut list, mut status, mut button) = (None, None, None);
+			for shape in output.shapes {
+				match shape.shape {
+					Shape::Rect(r) if r.fill == INPUT && r.rect.height() > 80. => {
+						list = Some(r.rect)
+					}
+					Shape::Text(t) if t.galley.text() == app.status => {
+						status = Some(t.visual_bounding_rect())
+					}
+					Shape::Rect(r) if r.fill == Color32::from_gray(235) => button = Some(r.rect),
+					_ => {}
+				}
+			}
+			let center = (list.unwrap().bottom() + button.unwrap().top()) / 2.;
+			assert!((status.unwrap().center().y - center).abs() <= 1.5);
+		}
+	}
+
+	#[test]
+	fn device_columns_keep_clear_space() {
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		app.mode = Mode::Devices;
+		app.fields[0] = "vpn.example".into();
+		app.devices = Some(
+			backend::devices(concat!(
+				"PC 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+				"WWWWWWWWWWWWWWW 254 AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n",
+			))
+			.unwrap(),
+		);
+		for width in [420., 456., 720.] {
+			let raw = RawInput {
+				screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 330.))),
+				..Default::default()
+			};
+			let output = ctx.run(raw, |ctx| app.screen(ctx));
+			let mut addresses = Vec::new();
+			let mut names = Vec::new();
+			let mut saves = Vec::new();
+			for shape in output.shapes {
+				let Shape::Text(label) = shape.shape else {
+					continue;
+				};
+				let text = label.galley.text();
+				assert!(!matches!(text, "vpn.example" | "Disconnect" | "\u{e72c}"));
+				if text.starts_with("10.77.31.") {
+					addresses.push(label.visual_bounding_rect());
+				} else if text == "PC" || text.starts_with("WW") {
+					names.push(label.visual_bounding_rect());
+				} else if text.ends_with("Save") {
+					saves.push(label.visual_bounding_rect());
+				}
+			}
+			assert_eq!((names.len(), addresses.len(), saves.len()), (2, 2, 2));
+			assert_eq!(addresses[0].left(), addresses[1].left());
+			for i in 0..2 {
+				assert!(addresses[i].left() - names[i].right() >= 12.);
+				assert!(saves[i].left() - addresses[i].right() >= 12.);
+			}
+		}
+	}
+
+	#[test]
+	fn device_actions_use_one_session_and_require_confirmation() {
+		let ctx = Context::default();
+		let mut app = Installer::new(&ctx);
+		let (events, rx) = mpsc::channel();
+		let (requests, commands) = mpsc::channel();
+		app.fields[0] = "vpn.example".into();
+		app.session = Some(Session {
+			events: rx,
+			requests,
+		});
+		let peers =
+			|| backend::devices("VPN 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").unwrap();
+		events.send(Event::Devices(peers())).unwrap();
+		for _ in 0..3 {
+			frame(&ctx, &mut app, vec![]);
+		}
+		assert!(app.mode == Mode::Devices && !app.busy && app.export.is_none());
+		click(&ctx, &mut app, pos2(220., 277.));
+		assert!(matches!(app.page, Page::Add(_)));
+		frame(&ctx, &mut app, vec![Input::Text("Phone".into())]);
+		click(&ctx, &mut app, pos2(320., 277.));
+		assert!(matches!(commands.try_recv(), Ok(Request::Add(name)) if name == "Phone"));
+		events
+			.send(Event::Rejected("Duplicate name".into()))
+			.unwrap();
+		frame(&ctx, &mut app, vec![]);
+		assert!(app.error && !app.busy);
+		click(&ctx, &mut app, pos2(355., 100.));
+		assert!(matches!(commands.try_recv(), Ok(Request::Export(_))));
+		assert!(matches!(app.export, Some(Export::Qr(_))));
+		events.send(Event::Profile("sample".repeat(60))).unwrap();
+		frame(&ctx, &mut app, vec![]);
+		assert!(matches!(app.page, Page::Qr(_, _)));
+		click(&ctx, &mut app, pos2(228., 284.));
+		assert!(matches!(app.page, Page::List));
+		click(&ctx, &mut app, pos2(400., 100.));
+		assert!(matches!(app.page, Page::Revoke(_)));
+		assert!(commands.try_recv().is_err());
+		click(&ctx, &mut app, pos2(320., 277.));
+		assert!(matches!(commands.try_recv(), Ok(Request::Remove(_))));
+		events.send(Event::Devices(Vec::new())).unwrap();
+		frame(&ctx, &mut app, vec![]);
+		click(&ctx, &mut app, pos2(138., 34.));
+		assert!(app.session.is_none() && app.devices.is_none());
+		assert!(matches!(
+			commands.try_recv(),
+			Err(mpsc::TryRecvError::Disconnected)
+		));
+	}
+
+	#[test]
 	fn controls_and_mode_switch() {
 		let ctx = Context::default();
 		let mut app = Installer::new(&ctx);
 		frame(&ctx, &mut app, vec![]);
 		frame(&ctx, &mut app, vec![]);
 		click(&ctx, &mut app, pos2(220., 277.));
-		assert!(app.error && app.work.is_none());
+		assert!(app.error && app.session.is_none());
 		for (index, x, y, text) in [
 			(0, 90., 121., "vpn.example.org"),
 			(2, 360., 121., "2222"),
@@ -753,10 +1333,12 @@ mod tests {
 			select_paste(&ctx, &mut app, text);
 			assert_eq!(app.fields[index], text);
 		}
-		click(&ctx, &mut app, pos2(150., 34.));
-		assert!(app.remove);
-		click(&ctx, &mut app, pos2(56., 34.));
-		assert!(!app.remove);
+		click(&ctx, &mut app, pos2(228., 34.));
+		assert!(app.mode == Mode::Devices);
+		click(&ctx, &mut app, pos2(420., 34.));
+		assert!(app.mode == Mode::Uninstall);
+		click(&ctx, &mut app, pos2(36., 34.));
+		assert!(app.mode == Mode::Install);
 		assert_eq!(app.fields[3], "43210");
 	}
 }
