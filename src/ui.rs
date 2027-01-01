@@ -123,6 +123,7 @@ enum RowAction {
 fn action_clicked(mut button: Response, hint: &str) -> bool {
 	// egui anchors tooltips at the left edge after an invisible sizing pass.
 	if button.hovered() {
+		button.rect.max.y += 6.;
 		let id = egui::containers::next_tooltip_id(&button.ctx, button.id);
 		if let Some(size) = AreaState::load(&button.ctx, id).and_then(|area| area.size) {
 			button.rect =
@@ -1519,7 +1520,7 @@ mod tests {
 				}
 			}
 			let tooltip = tooltip.expect(hint);
-			assert!(tooltip.top() > button.bottom());
+			assert!(tooltip.top() >= button.bottom() + 10.);
 			assert!(
 				(tooltip.center().x - button.center().x).abs() < 2.,
 				"{hint}: {tooltip:?} {button:?}"
